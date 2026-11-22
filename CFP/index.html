@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>中文脚本运行器</title>
+    <style>
+        *{box-sizing: border-box;margin:0;padding:0;font-family:system-ui}
+        body{padding:12px;background:#ececec;}
+        .container{max-width:1200px;margin:0 auto;}
+        h1{margin-bottom:10px;font-size:19px;}
+
+        /* 编辑器区域 */
+        .editor-wrap{display:flex;border:1px solid #bbb;background:#fff;}
+        .line-numbers{
+            padding:10px 4px;
+            background:#eeeeee;
+            text-align:right;
+            color:#555;
+            font-family:monospace;
+            font-size:14px;
+            line-height:1.5;
+            min-width:45px;
+            user-select:none;
+        }
+        #code{
+            flex:1;
+            border:none;
+            outline:none;
+            padding:10px;
+            font-family:monospace;
+            font-size:14px;
+            line-height:1.5;
+            min-height:220px;
+            resize:vertical;
+        }
+        .bar{margin:8px 0 12px 0;}
+        button{
+            padding:8px 20px;
+            font-size:15px;
+            cursor:pointer;
+            background:#2563eb;
+            color:#fff;
+            border:none;
+            border-radius:4px;
+        }
+        button:hover{background:#1d4ed8;}
+
+        /* Canvas画布 */
+        #canvasBox{
+            border:1px solid #aaa;
+            background:#ffffff;
+            margin-bottom:10px;
+        }
+        #screen{
+            display:block;
+            width:1180px;
+            height:450px;
+            background:#ffffff;
+        }
+
+        /* 日志输出框：错误、运行日志 */
+        #output{
+            background:#111827;
+            color:#22c55e;
+            padding:10px;
+            min-height:120px;
+            max-height:160px;
+            overflow:auto;
+            white-space:pre-wrap;
+            font-family:monospace;
+            border-radius:4px;
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>中文脚本运行器</h1>
+    <div class="editor-wrap">
+        <div class="line-numbers" id="lineNum">1</div>
+        <textarea id="code" placeholder="写中文代码...">字符 提示 = “你好中文解释器”
+打印(“画布上第一行文字”)
+打印(提示)
+整数 n = 666
+打印(n)
+</textarea>
+    </div>
+    <div class="bar">
+        <button id="runBtn">▶ 运行</button>
+    </div>
+
+    <!-- 白色画布区域 -->
+    <div id="canvasBox">
+        <canvas id="screen"></canvas>
+    </div>
+
+    <!-- 日志：错误、变量信息 -->
+    <div id="output">等待运行...</div>
+</div>
+
+<script>
+const codeEl = document.getElementById('code');
+const lineNumEl = document.getElementById('lineNum');
+const runBtn = document.getElementById('runBtn');
+const outputEl = document.getElementById('output');
+const canvas = document.getElementById("screen");
+const ctx = canvas.getContext("2d");
+
+// 高清DPR修复，解决canvas文字模糊
+function setupCanvas(){
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    canvas.width = rect.width * dpr;
+    canvas.height = rect.height * dpr;
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.scale(dpr, dpr);
+    ctx.textBaseline = "top"; // y坐标按文字顶部对齐
+}
+
+// 更新代码框行号
+function updateLineNumber(){
+    const lines = codeEl.value.split('\n').length;
+    let s = "";
+    for(let i=1;i<=lines;i++) s += i + "\n";
+    lineNumEl.innerText = s.trimEnd();
+}
+codeEl.addEventListener('input', updateLineNumber);
+updateLineNumber();
+
+// 清空画布为纯白色
+function clearCanvas(){
+    ctx.fillStyle="#ffffff";
+    ctx.fillRect(0, 0, canvas.width / window.devicePixelRatio, canvas.height / window.devicePixelRatio);
+}
+
+// 渲染后端传过来的绘图指令
+function renderDrawCommands(cmds){
+    clearCanvas();
+    for(let item of cmds){
+        ctx.font = `${item.size}px "Microsoft YaHei"`;
+        ctx.fillStyle = item.color;
+        ctx.textBaseline = "top";
+        ctx.fillText(item.text, item.x, item.y);
+    }
+}
+
+// 页面初始化执行一次高清适配
+setupCanvas();
+
+runBtn.onclick = async function(){
+    const codeText = codeEl.value;
+    outputEl.textContent = "正在执行...";
+    setupCanvas();
+    clearCanvas();
+    try{
+        const resp = await fetch("/run",{
+            method:"POST",
+            headers:{"Content-Type":"application/json"},
+            body: JSON.stringify({code: codeText})
+        });
+        const data = await resp.json();
+        outputEl.textContent = data.result;
+        renderDrawCommands(data.draw_cmds || []);
+    }catch(e){
+        outputEl.textContent = "网络错误："+e.toString();
+    }
+}
+</script>
+</body>
+</html>
