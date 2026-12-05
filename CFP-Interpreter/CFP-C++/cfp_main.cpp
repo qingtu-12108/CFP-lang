@@ -1,0 +1,1577 @@
+#include "cfp_main.h"
+
+/* ============================================================
+   1. 值类型实现
+   ============================================================ */
+
+/* 按 Python 的方式输出浮点：最短且能原样读回的写法 */
+static string fmt_double(double x) {
+    if (std::isnan(x)) return "nan";
+    if (std::isinf(x)) return x > 0 ? "inf" : "-inf";
+    if (x == 0.0) return std::signbit(x) ? "-0.0" : "0.0";
+
+    string best;
+    for (int prec = 1; prec <= 17; prec++) {
+        char buf[80];
+        snprintf(buf, sizeof(buf), "%.*g", prec, x);
+        if (strtod(buf, nullptr) == x) { best = buf; break; }
+    }
+    if (best.empty()) {
+        char buf[80];
+        snprintf(buf, sizeof(buf), "%.17g", x);
+        best = buf;
+    }
+    if (best.find('.') == string::npos && best.find('e') == string::npos) best += ".0";
+    return best;
+}
+
+CfpValue CfpValue::Nil() { CfpValue v; v.data = monostate{}; return v; }
+CfpValue CfpValue::Int(long long x) { CfpValue v; v.data = x; return v; }
+CfpValue CfpValue::Float(double x) { CfpValue v; v.data = x; return v; }
+CfpValue CfpValue::Bool(bool x) { CfpValue v; v.data = x; return v; }
+CfpValue CfpValue::Str(const string &x) { CfpValue v; v.data = x; return v; }
+
+CfpValue CfpValue::List(const vector<CfpValue> &items) {
+    auto p = make_shared<CfpList>();
+    p->items = items;
+    CfpValue v;
+    v.data = p;
+    return v;
+}
+
+CfpValue CfpValue::ListPtr(const CfpListPtr &p) {
+    CfpValue v;
+    v.data = p;
+    return v;
+}
+
+bool CfpValue::is_nil() const { return holds_alternative<monostate>(data); }
+bool CfpValue::is_int() const { return holds_alternative<long long>(data); }
+bool CfpValue::is_float() const { return holds_alternative<double>(data); }
+bool CfpValue::is_bool() const { return holds_alternative<bool>(data); }
+bool CfpValue::is_str() const { return holds_alternative<string>(data); }
+bool CfpValue::is_list() const { return holds_alternative<CfpListPtr>(data); }
+bool CfpValue::is_number() const { return is_int() || is_float() || is_bool(); }
+
+long long CfpValue::as_int() const { return get<long long>(data); }
+double CfpValue::as_float() const {
+    if (is_int()) return (double)get<long long>(data);
+    if (is_bool()) return get<bool>(data) ? 1.0 : 0.0;
+    if (is_float()) return get<double>(data);
+    return 0.0;
+}
+bool CfpValue::as_bool() const { return get<bool>(data); }
+const string &CfpValue::as_str() const { return get<string>(data); }
+CfpListPtr CfpValue::as_list() const { return get<CfpListPtr>(data); }
+
+bool CfpValue::truthy() const {
+    if (is_nil()) return false;
+    if (is_bool()) return as_bool();
+    if (is_int()) return as_int() != 0;
+    if (is_float()) return as_float() != 0.0;
+    if (is_str()) return !as_str().empty();
+    if (is_list()) return !as_list()->items.empty();
+    return false;
+}
+
+string CfpValue::type_cn() const {
+    if (is_nil()) return "空值";
+    if (is_int()) return "整数";
+    if (is_float()) return "浮点";
+    if (is_bool()) return "布尔";
+    if (is_str()) return "字符";
+    if (is_list()) return "列表";
+    return "未知";
+}
+
+string CfpValue::to_text() const {
+    if (is_nil()) return "None";
+    if (is_bool()) return as_bool() ? "True" : "False";
+    if (is_int()) return to_string(as_int());
+    if (is_float()) return fmt_double(as_float());
+    if (is_str()) return as_str();
+    if (is_list()) {
+        string r = "[";
+        auto p = as_list();
+        for (size_t i = 0; i < p->items.size(); i++) {
+            if (i) r += ", ";
+            r += cfp_py_repr(p->items[i]);
+        }
+        r += "]";
+        return r;
+    }
+    return "None";
+}
+
+string cfp_py_repr(const CfpValue &v) {
+    if (v.is_nil()) return "None";
+    if (v.is_bool()) return v.as_bool() ? "True" : "False";
+    if (v.is_int()) return to_string(v.as_int());
+    if (v.is_float()) return fmt_double(v.as_float());
+    if (v.is_list()) {
+        string r = "[";
+        auto p = v.as_list();
+        for (size_t i = 0; i < p->items.size(); i++) {
+            if (i) r += ", ";
+            r += cfp_py_repr(p->items[i]);
+        }
+        r += "]";
+        return r;
+    }
+    if (v.is_str()) {
+        string s = v.as_str();
+        string r = "'";
+        for (char c : s) {
+            if (c == '\\') r += "\\\\";
+            else if (c == '\'') r += "\\'";
+            else if (c == '\n') r += "\\n";
+            else if (c == '\t') r += "\\t";
+            else r += c;
+        }
+        r += "'";
+        return r;
+    }
+    return "None";
+}
+
+/* ============================================================
+   2. 报错
+   ============================================================ */
+
+void Runtime::setv(const string &name, const CfpValue &v) {
+    if (!env.count(name)) env_order.push_back(name);
+    env[name] = v;
+}
+
+void Runtime::err(int ln, const string &cn, const string &en) {
+    err_cn.push_back("【语法错误】第" + to_string(ln) + "行：" + cn);
+    err_en.push_back("[Syntax Error] Line " + to_string(ln) + ": " + en);
+}
+
+void Runtime::rt_err(int ln, const string &cn, const string &en) {
+    err_cn.push_back("【运行错误】第" + to_string(ln) + "行：" + cn);
+    err_en.push_back("[Runtime Error] Line " + to_string(ln) + ": " + en);
+}
+
+/* ============================================================
+   3. 字符串 / UTF-8 工具
+   ============================================================ */
+
+string cfp_trim(const string &s) {
+    size_t a = 0, b = s.size();
+    while (a < b && isspace((unsigned char)s[a])) a++;
+    while (b > a && isspace((unsigned char)s[b - 1])) b--;
+    return s.substr(a, b - a);
+}
+
+bool cfp_is_ident(const string &s) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (isalnum((int)c) || c == '_' || c >= 0x80) continue;
+        return false;
+    }
+    return true;
+}
+
+bool cfp_is_all_digits(const string &s) {
+    if (s.empty()) return false;
+    for (char c : s)
+        if (!isdigit((unsigned char)c)) return false;
+    return true;
+}
+
+bool cfp_starts_with(const string &s, const string &prefix) {
+    if (s.size() < prefix.size()) return false;
+    return s.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool cfp_ends_with(const string &s, const string &suffix) {
+    if (s.size() < suffix.size()) return false;
+    return s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+vector<string> cfp_split_top_level(const string &text, char sep) {
+    vector<string> out;
+    string buf;
+    int dep = 0;
+    int qmode = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        char ch = text[i];
+        if (qmode) {
+            buf.push_back(ch);
+            if ((qmode == 1 && ch == '"') || (qmode == 3 && ch == '\'')) qmode = 0;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            qmode = (ch == '"') ? 1 : 3;
+            buf.push_back(ch);
+            continue;
+        }
+        if (ch == '(' || ch == '[' || ch == '{') dep++;
+        else if (ch == ')' || ch == ']' || ch == '}') dep--;
+        if (ch == sep && dep == 0) {
+            out.push_back(buf);
+            buf.clear();
+            continue;
+        }
+        buf.push_back(ch);
+    }
+    out.push_back(buf);
+    return out;
+}
+
+int cfp_find_top_eq(const string &s) {
+    int dep = 0;
+    int qmode = 0;
+    for (int i = 0; i < (int)s.size(); i++) {
+        char ch = s[i];
+        if (qmode) {
+            if ((qmode == 1 && ch == '"') || (qmode == 3 && ch == '\'')) qmode = 0;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            qmode = (ch == '"') ? 1 : 3;
+            continue;
+        }
+        if (ch == '(' || ch == '[' || ch == '{') { dep++; continue; }
+        if (ch == ')' || ch == ']' || ch == '}') { dep--; continue; }
+        if (ch == '=' && dep == 0) {
+            char prev = i > 0 ? s[i - 1] : '\0';
+            char nxt = (i + 1 < (int)s.size()) ? s[i + 1] : '\0';
+            if (prev == '<' || prev == '>' || prev == '=' || prev == '!' || nxt == '=') continue;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int u8_dec(const string &s, size_t &i) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x80) { i += 1; return (int)c; }
+    int cp;
+    size_t len;
+    if ((c >> 5) == 0x6) { cp = c & 0x1F; len = 2; }
+    else if ((c >> 4) == 0xE) { cp = c & 0x0F; len = 3; }
+    else if ((c >> 3) == 0x1E) { cp = c & 0x07; len = 4; }
+    else { i += 1; return (int)c; }
+    if (i + len > s.size()) { i = s.size(); return (int)c; }
+    for (size_t k = 1; k < len; k++) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
+    i += len;
+    return cp;
+}
+
+static void u8_app(string &out, int cp) {
+    if (cp < 0x80) { out.push_back((char)cp); return; }
+    if (cp < 0x800) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+        return;
+    }
+    if (cp < 0x10000) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+        return;
+    }
+    out.push_back((char)(0xF0 | (cp >> 18)));
+    out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back((char)(0x80 | (cp & 0x3F)));
+}
+
+size_t cfp_utf8_len(const string &s) {
+    size_t i = 0, n = 0;
+    while (i < s.size()) {
+        size_t save = i;
+        u8_dec(s, i);
+        if (i == save) i = save + 1;
+        n++;
+    }
+    return n;
+}
+
+/* ============================================================
+   4. 预处理：全角转半角 + 注释 + 逻辑符
+   ============================================================ */
+
+/* 第一遍：引号外全角 -> 半角，中文引号 -> 英文引号 */
+static string width_pass(const string &raw) {
+    string out;
+    size_t i = 0;
+    int qmode = 0;  // 0=无 1=" 2=中文右引号 3='
+
+    while (i < raw.size()) {
+        size_t start = i;
+        int cp;
+        if ((unsigned char)raw[i] >= 0x80) cp = u8_dec(raw, i);
+        else { cp = (unsigned char)raw[i]; i++; }
+
+        if (qmode) {
+            if (qmode == 1 && cp == '"') { qmode = 0; out.push_back('"'); }
+            else if (qmode == 3 && cp == '\'') { qmode = 0; out.push_back('\''); }
+            else if (qmode == 2 && cp == 0x201D) { qmode = 0; out.push_back('"'); }
+            else out.append(raw, start, i - start);
+            continue;
+        }
+
+        if (cp == 0x201C) { out.push_back('"'); qmode = 2; continue; }   // “
+        if (cp == 0x201D) { out.push_back('"'); continue; }              // ” 落单
+        if (cp == '"') { out.push_back('"'); qmode = 1; continue; }
+        if (cp == '\'') { out.push_back('\''); qmode = 3; continue; }
+        if (cp == 0x3000) { out.push_back(' '); continue; }              // 全角空格
+        if (cp >= 0xFF01 && cp <= 0xFF5E) { out.push_back((char)(cp - 0xFEE0)); continue; }
+
+        out.append(raw, start, i - start);
+    }
+    return out;
+}
+
+/* 第二遍：@@ 注释、! && || 逻辑符 */
+static string logic_pass(const string &in, bool &in_block) {
+    string out;
+    size_t i = 0;
+    int qmode = 0;
+
+    while (i < in.size()) {
+        char c = in[i];
+
+        /* 块注释优先：注释里出现的引号不参与字符串判断 */
+        if (in_block) {
+            if (c == '@' && i + 1 < in.size() && in[i + 1] == '@') { in_block = false; qmode = 0; i += 2; continue; }
+            i++;
+            continue;
+        }
+
+        if (qmode) {
+            out.push_back(c);
+            if ((qmode == 1 && c == '"') || (qmode == 3 && c == '\'')) qmode = 0;
+            i++;
+            continue;
+        }
+        if (c == '"') { qmode = 1; out.push_back(c); i++; continue; }
+        if (c == '\'') { qmode = 3; out.push_back(c); i++; continue; }
+
+        if (c == '@') {
+            if (i + 1 < in.size() && in[i + 1] == '@') {
+                string sofar = cfp_trim(out);
+                bool has_more_at = in.find('@', i + 2) != string::npos;
+                if (sofar.empty() || has_more_at) { in_block = true; i += 2; continue; }
+                break;  // 行尾注释：丢弃本行剩余
+            }
+            out.push_back('@');
+            i++;
+            continue;
+        }
+
+        if (c == '!') {
+            if (i + 1 < in.size() && in[i + 1] == '=') { out += "!="; i += 2; continue; }
+            out += " not ";
+            i++;
+            continue;
+        }
+        if (c == '&') {
+            if (i + 1 < in.size() && in[i + 1] == '&') { out += " and "; i += 2; continue; }
+            out.push_back('&');
+            i++;
+            continue;
+        }
+        if (c == '|') {
+            if (i + 1 < in.size() && in[i + 1] == '|') { out += " or "; i += 2; continue; }
+            out.push_back('|');
+            i++;
+            continue;
+        }
+
+        out.push_back(c);
+        i++;
+    }
+    return out;
+}
+
+vector<pair<string, int>> cfp_preprocess(const string &code) {
+    vector<pair<string, int>> res;
+    bool in_block = false;
+
+    string text = code;
+    // 去 BOM
+    if (text.size() >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF)
+        text = text.substr(3);
+
+    stringstream ss(text);
+    string raw;
+    int ln = 0;
+    while (getline(ss, raw)) {
+        ln++;
+        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+        string half = width_pass(raw);
+        string fin = logic_pass(half, in_block);
+        res.emplace_back(cfp_trim(fin), ln);
+    }
+    return res;
+}
+
+/* ============================================================
+   5. 按大括号建树
+   ============================================================ */
+
+struct Seg {
+    int kind;   // 0=code 1=open 2=close
+    string val;
+};
+
+static vector<Seg> split_segments(const string &line) {
+    vector<Seg> segs;
+    string buf;
+    int qmode = 0;
+
+    for (size_t i = 0; i < line.size(); i++) {
+        char ch = line[i];
+        if (qmode) {
+            buf.push_back(ch);
+            if ((qmode == 1 && ch == '"') || (qmode == 3 && ch == '\'')) qmode = 0;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            qmode = (ch == '"') ? 1 : 3;
+            buf.push_back(ch);
+            continue;
+        }
+        if (ch == '{') {
+            string t = cfp_trim(buf);
+            if (!t.empty()) segs.push_back({0, t});
+            buf.clear();
+            segs.push_back({1, ""});
+            continue;
+        }
+        if (ch == '}') {
+            string t = cfp_trim(buf);
+            if (!t.empty()) segs.push_back({0, t});
+            buf.clear();
+            segs.push_back({2, ""});
+            continue;
+        }
+        buf.push_back(ch);
+    }
+    string t = cfp_trim(buf);
+    if (!t.empty()) segs.push_back({0, t});
+    return segs;
+}
+
+vector<TreeNodePtr> cfp_build_tree(const vector<pair<string, int>> &lines, Runtime &rt) {
+    vector<TreeNodePtr> root;
+    vector<vector<TreeNodePtr> *> stack;
+    vector<int> header_lns;
+    vector<TreeNodePtr> *cur = &root;
+
+    for (size_t k = 0; k < lines.size(); k++) {
+        const string &text = lines[k].first;
+        int ln = lines[k].second;
+
+        for (const Seg &seg : split_segments(text)) {
+            if (seg.kind == 0) {
+                auto nd = make_shared<TreeNode>();
+                nd->is_block = false;
+                nd->code = seg.val;
+                nd->ln = ln;
+                cur->push_back(nd);
+            } else if (seg.kind == 1) {
+                auto blk = make_shared<TreeNode>();
+                blk->is_block = true;
+                blk->ln = ln;
+                if (!cur->empty() && !cur->back()->is_block) {
+                    blk->header = cur->back()->code;
+                    blk->header_ln = cur->back()->ln;
+                    cur->pop_back();
+                }
+                cur->push_back(blk);
+                stack.push_back(cur);
+                header_lns.push_back(blk->header_ln);
+                cur = &blk->body;
+            } else {
+                if (stack.empty()) {
+                    rt.err(ln, "多余的右大括号 }", "extra right brace }");
+                    continue;
+                }
+                cur = stack.back();
+                stack.pop_back();
+                header_lns.pop_back();
+            }
+        }
+    }
+
+    if (!stack.empty()) {
+        int ln = header_lns.empty() ? 0 : header_lns.back();
+        rt.err(ln, "缺少右大括号 }，代码块没有闭合", "missing closing brace }");
+    }
+    return root;
+}
+
+/* ============================================================
+   6. 类型转换
+   ============================================================ */
+
+/* 把中文的“整数 变量 a ”转成英文 “variable a ” 用于英文报错 */
+static string to_en_where(const string &w) {
+    string r = w;
+    for (const char *t : {"整数", "浮点", "布尔", "字符", "列表"}) {
+        string ty = t;
+        if (cfp_starts_with(r, ty)) { r = r.substr(ty.size()); break; }
+    }
+    r = cfp_trim(r);
+    if (cfp_starts_with(r, "变量")) r = "variable" + r.substr(6);
+    else if (cfp_starts_with(r, "参数")) r = "parameter" + r.substr(6);
+    return cfp_trim(r) + " ";
+}
+
+static string en_type(const string &cn) {
+    if (cn == "整数") return "integer";
+    if (cn == "浮点") return "float";
+    if (cn == "布尔") return "boolean";
+    if (cn == "字符") return "string";
+    if (cn == "列表") return "list";
+    if (cn == "空值") return "None";
+    return cn;
+}
+
+pair<CfpValue, bool> cfp_cast(Runtime &rt, int ln, const string &tname, const CfpValue &v, const string &where) {
+    if (tname == "整数") {
+        if (v.is_bool()) {
+            rt.rt_err(ln, where + "必须是整数，不能是布尔值", to_en_where(where) + "must be integer, not boolean");
+            return {CfpValue::Nil(), false};
+        }
+        if (v.is_int()) return {v, true};
+        if (v.is_float()) {
+            rt.rt_err(ln, where + "必须是整数，不能是小数 " + v.to_text(), to_en_where(where) + "must be integer, not float");
+            return {CfpValue::Nil(), false};
+        }
+        rt.rt_err(ln, where + "必须是整数，实际是 " + v.type_cn(), to_en_where(where) + "must be integer, got " + en_type(v.type_cn()));
+        return {CfpValue::Nil(), false};
+    }
+    if (tname == "浮点") {
+        if (v.is_bool()) {
+            rt.rt_err(ln, where + "要求浮点，但给了布尔值", to_en_where(where) + " expects float, got boolean");
+            return {CfpValue::Nil(), false};
+        }
+        if (v.is_int()) return {CfpValue::Float((double)v.as_int()), true};
+        if (v.is_float()) return {v, true};
+        rt.rt_err(ln, where + "要求浮点，但类型是 " + v.type_cn(), to_en_where(where) + " expects float, got " + en_type(v.type_cn()));
+        return {CfpValue::Nil(), false};
+    }
+    if (tname == "布尔") {
+        if (v.is_bool()) return {v, true};
+        if (v.is_int()) {
+            long long x = v.as_int();
+            if (x == 0 || x == 1) return {CfpValue::Bool(x != 0), true};
+        }
+        rt.rt_err(ln, where + "要求布尔，只能写 0 / 1 / True / False", to_en_where(where) + " expects boolean, use 0/1/True/False");
+        return {CfpValue::Nil(), false};
+    }
+    if (tname == "字符") {
+        if (v.is_str()) return {v, true};
+        rt.rt_err(ln, "字符变量必须用引号包住文本，例如 字符 msg = \"你好\"", "char variable needs quoted text");
+        return {CfpValue::Nil(), false};
+    }
+    if (tname == "列表") {
+        if (v.is_list()) return {v, true};
+        rt.rt_err(ln, where + "要求列表，但类型是 " + v.type_cn(), to_en_where(where) + " expects list, got " + en_type(v.type_cn()));
+        return {CfpValue::Nil(), false};
+    }
+    rt.rt_err(ln, "未知类型 " + tname, "unknown type " + tname);
+    return {CfpValue::Nil(), false};
+}
+
+/* ============================================================
+   7. 运算
+   ============================================================ */
+
+static CfpValue arith(Runtime &rt, int ln, const string &op, const CfpValue &a, const CfpValue &b, bool *ok) {
+    if (ok) *ok = true;
+
+    // 字符拼接 / 列表拼接
+    if (op == "+") {
+        if (a.is_str() && b.is_str()) return CfpValue::Str(a.as_str() + b.as_str());
+        if (a.is_list() && b.is_list()) {
+            vector<CfpValue> items = a.as_list()->items;
+            for (auto &x : b.as_list()->items) items.push_back(x);
+            return CfpValue::List(items);
+        }
+    }
+    // 重复
+    if (op == "*") {
+        if (a.is_str() && b.is_int()) {
+            string r;
+            for (long long k = 0; k < b.as_int(); k++) r += a.as_str();
+            return CfpValue::Str(r);
+        }
+        if (a.is_int() && b.is_str()) {
+            string r;
+            for (long long k = 0; k < a.as_int(); k++) r += b.as_str();
+            return CfpValue::Str(r);
+        }
+        if (a.is_list() && b.is_int()) {
+            vector<CfpValue> items;
+            for (long long k = 0; k < b.as_int(); k++)
+                for (auto &x : a.as_list()->items) items.push_back(x);
+            return CfpValue::List(items);
+        }
+    }
+
+    if (a.is_nil() || b.is_nil()) {
+        if (ok) *ok = false;
+        return CfpValue::Nil();
+    }
+
+    if (!a.is_number() || !b.is_number()) {
+        rt.rt_err(ln, "运算类型不匹配：" + a.type_cn() + " 和 " + b.type_cn() + " 不能做 " + op + " 运算",
+                  "type mismatch: " + en_type(a.type_cn()) + " and " + en_type(b.type_cn()));
+        if (ok) *ok = false;
+        return CfpValue::Nil();
+    }
+
+    bool all_int = a.is_int() && b.is_int();
+
+    if (op == "/") {
+        double y = b.as_float();
+        if (y == 0.0) {
+            rt.rt_err(ln, "除数不能为 0", "division by zero");
+            if (ok) *ok = false;
+            return CfpValue::Nil();
+        }
+        return CfpValue::Float(a.as_float() / y);
+    }
+    if (op == "//") {
+        double y = b.as_float();
+        if (y == 0.0) {
+            rt.rt_err(ln, "除数不能为 0", "division by zero");
+            if (ok) *ok = false;
+            return CfpValue::Nil();
+        }
+        if (all_int) {
+            long long x = a.as_int(), yy = b.as_int();
+            long long q = x / yy;
+            if ((x % yy != 0) && ((x < 0) != (yy < 0))) q--;
+            return CfpValue::Int(q);
+        }
+        return CfpValue::Float(floor(a.as_float() / y));
+    }
+    if (op == "%") {
+        if (b.as_float() == 0.0) {
+            rt.rt_err(ln, "除数不能为 0", "division by zero");
+            if (ok) *ok = false;
+            return CfpValue::Nil();
+        }
+        if (all_int) {
+            long long x = a.as_int(), yy = b.as_int();
+            long long r = x % yy;
+            if (r != 0 && ((r < 0) != (yy < 0))) r += yy;
+            return CfpValue::Int(r);
+        }
+        double x = a.as_float(), y = b.as_float();
+        double r = fmod(x, y);
+        if (r != 0 && ((r < 0) != (y < 0))) r += y;
+        return CfpValue::Float(r);
+    }
+
+    if (all_int) {
+        long long x = a.as_int(), y = b.as_int();
+        if (op == "+") return CfpValue::Int(x + y);
+        if (op == "-") return CfpValue::Int(x - y);
+        if (op == "*") return CfpValue::Int(x * y);
+    }
+    double x = a.as_float(), y = b.as_float();
+    if (op == "+") return CfpValue::Float(x + y);
+    if (op == "-") return CfpValue::Float(x - y);
+    if (op == "*") return CfpValue::Float(x * y);
+
+    rt.rt_err(ln, "未知运算符 " + op, "unknown operator " + op);
+    if (ok) *ok = false;
+    return CfpValue::Nil();
+}
+
+/* ============================================================
+   8. 表达式求值器
+   ============================================================ */
+
+static bool ident_byte(unsigned char c) {
+    return isalnum((int)c) || c == '_' || c >= 0x80;
+}
+
+static const char *BUILTINS[] = {
+    "len", "str", "int", "float", "abs", "min", "max",
+    "round", "range", "list", "sum", "ord", "chr", nullptr
+};
+
+static bool is_builtin_name(const string &n) {
+    for (int i = 0; BUILTINS[i]; i++)
+        if (n == BUILTINS[i]) return true;
+    return false;
+}
+
+class ExprParser {
+public:
+    Runtime &rt;
+    const string &s;
+    int ln;
+    CfpVarEnv *local;
+    size_t p;
+
+    ExprParser(Runtime &r, const string &src, int line, CfpVarEnv *l)
+        : rt(r), s(src), ln(line), local(l), p(0) {}
+
+    CfpValue parse() { return parse_or(); }
+
+private:
+    bool eof() const { return p >= s.size(); }
+    char cc() const { return p < s.size() ? s[p] : '\0'; }
+    void skip() { while (p < s.size() && isspace((unsigned char)s[p])) p++; }
+
+    bool eat(const char *w) {
+        size_t n = strlen(w);
+        if (p + n > s.size()) return false;
+        if (s.compare(p, n, w) != 0) return false;
+        if (ident_byte((unsigned char)w[n - 1])) {
+            if (p + n < s.size() && ident_byte((unsigned char)s[p + n])) return false;
+        }
+        p += n;
+        return true;
+    }
+
+    /* ---------- 一元 / 后缀 / 基本 ---------- */
+
+    CfpValue parse_or() {
+        CfpValue a = parse_and();
+        for (;;) {
+            skip();
+            if (eat("或者") || eat("or") || eat("或")) {
+                skip();
+                CfpValue b = parse_and();
+                a = CfpValue::Bool(a.truthy() || b.truthy());
+            } else break;
+        }
+        return a;
+    }
+
+    CfpValue parse_and() {
+        CfpValue a = parse_not();
+        for (;;) {
+            skip();
+            if (eat("并且") || eat("and") || eat("且") || eat("与")) {
+                skip();
+                CfpValue b = parse_not();
+                a = CfpValue::Bool(a.truthy() && b.truthy());
+            } else break;
+        }
+        return a;
+    }
+
+    CfpValue parse_not() {
+        skip();
+        if (eat("not") || eat("非")) {
+            skip();
+            CfpValue v = parse_not();
+            return CfpValue::Bool(!v.truthy());
+        }
+        return parse_cmp();
+    }
+
+    CfpValue parse_cmp() {
+        CfpValue a = parse_add();
+        for (;;) {
+            skip();
+            string op;
+            if (eat("==")) op = "==";
+            else if (eat("!=")) op = "!=";
+            else if (eat("<=")) op = "<=";
+            else if (eat(">=")) op = ">=";
+            else if (eat("<")) op = "<";
+            else if (eat(">")) op = ">";
+            else break;
+            skip();
+            CfpValue b = parse_add();
+            a = cmp_apply(op, a, b);
+        }
+        return a;
+    }
+
+    CfpValue cmp_apply(const string &op, const CfpValue &a, const CfpValue &b) {
+        bool ints = a.is_int() && b.is_int();
+        if (a.is_number() && b.is_number()) {
+            if (ints) {
+                long long x = a.as_int(), y = b.as_int();
+                if (op == "==") return CfpValue::Bool(x == y);
+                if (op == "!=") return CfpValue::Bool(x != y);
+                if (op == "<") return CfpValue::Bool(x < y);
+                if (op == ">") return CfpValue::Bool(x > y);
+                if (op == "<=") return CfpValue::Bool(x <= y);
+                return CfpValue::Bool(x >= y);
+            }
+            double x = a.as_float(), y = b.as_float();
+            if (op == "==") return CfpValue::Bool(x == y);
+            if (op == "!=") return CfpValue::Bool(x != y);
+            if (op == "<") return CfpValue::Bool(x < y);
+            if (op == ">") return CfpValue::Bool(x > y);
+            if (op == "<=") return CfpValue::Bool(x <= y);
+            return CfpValue::Bool(x >= y);
+        }
+        if (a.is_str() && b.is_str()) {
+            int c = a.as_str().compare(b.as_str());
+            if (op == "==") return CfpValue::Bool(c == 0);
+            if (op == "!=") return CfpValue::Bool(c != 0);
+            if (op == "<") return CfpValue::Bool(c < 0);
+            if (op == ">") return CfpValue::Bool(c > 0);
+            if (op == "<=") return CfpValue::Bool(c <= 0);
+            return CfpValue::Bool(c >= 0);
+        }
+        if (op == "==") return CfpValue::Bool(a.to_text() == b.to_text());
+        if (op == "!=") return CfpValue::Bool(a.to_text() != b.to_text());
+
+        rt.rt_err(ln, "字符不能和数字比较大小，字符只能用 == 或 != 比较",
+                  "cannot compare char with number");
+        return CfpValue::Bool(false);
+    }
+
+    CfpValue parse_add() {
+        CfpValue a = parse_mul();
+        for (;;) {
+            skip();
+            char c = cc();
+            if (c == '+') {
+                p++; skip();
+                CfpValue b = parse_mul();
+                bool ok = true;
+                a = arith(rt, ln, "+", a, b, &ok);
+                if (!ok) return CfpValue::Nil();
+            } else if (c == '-') {
+                p++; skip();
+                CfpValue b = parse_mul();
+                bool ok = true;
+                a = arith(rt, ln, "-", a, b, &ok);
+                if (!ok) return CfpValue::Nil();
+            } else break;
+        }
+        return a;
+    }
+
+    CfpValue parse_mul() {
+        CfpValue a = parse_unary();
+        for (;;) {
+            skip();
+            if (eat("//")) {
+                skip();
+                CfpValue b = parse_unary();
+                bool ok = true;
+                a = arith(rt, ln, "//", a, b, &ok);
+                if (!ok) return CfpValue::Nil();
+                continue;
+            }
+            char c = cc();
+            if (c == '*' || c == '/' || c == '%') {
+                p++; skip();
+                CfpValue b = parse_unary();
+                bool ok = true;
+                a = arith(rt, ln, string(1, c), a, b, &ok);
+                if (!ok) return CfpValue::Nil();
+                continue;
+            }
+            break;
+        }
+        return a;
+    }
+
+    CfpValue parse_unary() {
+        skip();
+        if (cc() == '-') {
+            p++;
+            CfpValue v = parse_power();
+            if (v.is_int()) return CfpValue::Int(-v.as_int());
+            if (v.is_number()) return CfpValue::Float(-v.as_float());
+            rt.rt_err(ln, "负号只能用于数字", "unary minus on non-number");
+            return CfpValue::Nil();
+        }
+        if (cc() == '+') { p++; return parse_unary(); }
+        return parse_power();
+    }
+
+    CfpValue parse_power() {
+        CfpValue a = parse_postfix();
+        skip();
+        if (eat("**")) {
+            skip();
+            CfpValue b = parse_unary();
+            return power_of(a, b);
+        }
+        return a;
+    }
+
+    CfpValue power_of(const CfpValue &a, const CfpValue &b) {
+        if (!a.is_number() || !b.is_number()) {
+            rt.rt_err(ln, "乘方只支持数字", "power expects numbers");
+            return CfpValue::Nil();
+        }
+        if (a.is_int() && b.is_int() && b.as_int() >= 0 && b.as_int() <= 62) {
+            long long base = a.as_int();
+            long long e = b.as_int();
+            long long r = 1;
+            for (long long i = 0; i < e; i++) r *= base;
+            return CfpValue::Int(r);
+        }
+        return CfpValue::Float(pow(a.as_float(), b.as_float()));
+    }
+
+    CfpValue parse_postfix() {
+        CfpValue v = parse_primary();
+        for (;;) {
+            skip();
+            if (cc() == '[') {
+                p++;
+                CfpValue idx = parse_or();
+                skip();
+                if (cc() == ']') p++;
+                else {
+                    rt.rt_err(ln, "下标缺少右括号 ]", "missing ]");
+                    return CfpValue::Nil();
+                }
+                v = index_of(v, idx);
+                continue;
+            }
+            break;
+        }
+        return v;
+    }
+
+    CfpValue index_of(const CfpValue &v, const CfpValue &idx) {
+        if (!idx.is_int()) {
+            rt.rt_err(ln, "下标必须是整数", "index must be integer");
+            return CfpValue::Nil();
+        }
+        long long k = idx.as_int();
+        if (v.is_list()) {
+            auto lp = v.as_list();
+            long long n = (long long)lp->items.size();
+            if (k < 0) k += n;
+            if (k < 0 || k >= n) {
+                rt.rt_err(ln, "下标越界：长度 " + to_string(n) + "，访问 " + to_string(idx.as_int()), "index out of range");
+                return CfpValue::Nil();
+            }
+            return lp->items[(size_t)k];
+        }
+        if (v.is_str()) {
+            const string &str = v.as_str();
+            long long n = (long long)cfp_utf8_len(str);
+            if (k < 0) k += n;
+            if (k < 0 || k >= n) {
+                rt.rt_err(ln, "下标越界：长度 " + to_string(n) + "，访问 " + to_string(idx.as_int()), "index out of range");
+                return CfpValue::Nil();
+            }
+            size_t pos = 0;
+            for (long long i = 0; i < k; i++) u8_dec(str, pos);
+            size_t st = pos;
+            u8_dec(str, pos);
+            return CfpValue::Str(str.substr(st, pos - st));
+        }
+        rt.rt_err(ln, "只有列表和字符可以取下标", "index only on list/string");
+        return CfpValue::Nil();
+    }
+
+    CfpValue parse_primary() {
+        skip();
+        if (eof()) {
+            rt.rt_err(ln, "表达式不完整", "incomplete expression");
+            return CfpValue::Nil();
+        }
+        char c = cc();
+
+        if (isdigit((unsigned char)c)) return parse_number();
+        if (c == '"' || c == '\'') return parse_string();
+        if (c == '(') {
+            p++;
+            CfpValue v = parse_or();
+            skip();
+            if (cc() == ')') p++;
+            else rt.rt_err(ln, "表达式缺少右括号 )", "missing )");
+            return v;
+        }
+        if (c == '[') {
+            p++;
+            vector<CfpValue> items;
+            skip();
+            if (cc() == ']') { p++; return CfpValue::List(items); }
+            for (;;) {
+                items.push_back(parse_or());
+                skip();
+                if (cc() == ',') { p++; skip(); continue; }
+                if (cc() == ']') { p++; break; }
+                rt.rt_err(ln, "列表缺少右括号 ]", "missing ]");
+                return CfpValue::List(items);
+            }
+            return CfpValue::List(items);
+        }
+        if (ident_byte((unsigned char)c)) return parse_name();
+
+        rt.rt_err(ln, "无法识别的表达式片段：" + s, "invalid expression: " + s);
+        return CfpValue::Nil();
+    }
+
+    CfpValue parse_number() {
+        size_t st = p;
+        while (p < s.size() && isdigit((unsigned char)s[p])) p++;
+        bool isf = false;
+        if (p + 1 < s.size() && s[p] == '.' && isdigit((unsigned char)s[p + 1])) {
+            isf = true;
+            p++;
+            while (p < s.size() && isdigit((unsigned char)s[p])) p++;
+        }
+        if (p < s.size() && (s[p] == 'e' || s[p] == 'E')) {
+            size_t save = p;
+            p++;
+            if (p < s.size() && (s[p] == '+' || s[p] == '-')) p++;
+            if (p < s.size() && isdigit((unsigned char)s[p])) {
+                isf = true;
+                while (p < s.size() && isdigit((unsigned char)s[p])) p++;
+            } else p = save;
+        }
+        string t = s.substr(st, p - st);
+        if (isf) return CfpValue::Float(atof(t.c_str()));
+        return CfpValue::Int(atoll(t.c_str()));
+    }
+
+    CfpValue parse_string() {
+        char q = cc();
+        p++;
+        string out;
+        while (!eof() && cc() != q) {
+            char ch = cc();
+            if (ch == '\\' && p + 1 < s.size()) {
+                char nx = s[p + 1];
+                p += 2;
+                if (nx == 'n') out.push_back('\n');
+                else if (nx == 't') out.push_back('\t');
+                else if (nx == 'r') out.push_back('\r');
+                else if (nx == '\\') out.push_back('\\');
+                else if (nx == '"') out.push_back('"');
+                else if (nx == '\'') out.push_back('\'');
+                else { out.push_back('\\'); out.push_back(nx); }
+            } else {
+                out.push_back(ch);
+                p++;
+            }
+        }
+        if (!eof()) p++;
+        return CfpValue::Str(out);
+    }
+
+    CfpValue parse_name() {
+        size_t st = p;
+        while (p < s.size() && ident_byte((unsigned char)s[p])) p++;
+        string name = s.substr(st, p - st);
+
+        if (name == "True") return CfpValue::Bool(true);
+        if (name == "False") return CfpValue::Bool(false);
+        if (name == "None") return CfpValue::Nil();
+
+        skip();
+        if (cc() == '(') {
+            p++;
+            vector<CfpValue> args;
+            skip();
+            if (cc() == ')') p++;
+            else {
+                for (;;) {
+                    args.push_back(parse_or());
+                    skip();
+                    if (cc() == ',') { p++; skip(); continue; }
+                    if (cc() == ')') { p++; break; }
+                    rt.rt_err(ln, "函数 " + name + " 的参数括号不匹配", "argument brackets mismatch in " + name);
+                    return CfpValue::Nil();
+                }
+            }
+            return dispatch(name, args);
+        }
+
+        if (local) {
+            auto it = local->find(name);
+            if (it != local->end()) return it->second;
+        }
+        auto it2 = rt.env.find(name);
+        if (it2 != rt.env.end()) return it2->second;
+
+        rt.rt_err(ln, "变量「" + name + "」没有定义，或函数不存在",
+                  "undefined variable or function '" + name + "'");
+        return CfpValue::Nil();
+    }
+
+    CfpValue dispatch(const string &name, vector<CfpValue> &args) {
+        auto it = rt.funcs.find(name);
+        if (it != rt.funcs.end()) return cfp_call_function(rt, name, args, ln, local);
+        if (is_builtin_name(name)) return call_builtin(name, args);
+        rt.rt_err(ln, "变量「" + name + "」没有定义，或函数不存在",
+                  "undefined variable or function '" + name + "'");
+        return CfpValue::Nil();
+    }
+
+    CfpValue call_builtin(const string &name, vector<CfpValue> &args);
+};
+
+/* ---------- 内建函数 ---------- */
+
+CfpValue ExprParser::call_builtin(const string &name, vector<CfpValue> &args) {
+    auto need = [&](size_t n) -> bool {
+        if (args.size() != n) {
+            rt.rt_err(ln, name + " 需要 " + to_string(n) + " 个参数，实际给了 " + to_string(args.size()) + " 个",
+                      name + " expects " + to_string(n) + " args");
+            return false;
+        }
+        return true;
+    };
+
+    if (name == "len") {
+        if (!need(1)) return CfpValue::Nil();
+        if (args[0].is_str()) return CfpValue::Int((long long)cfp_utf8_len(args[0].as_str()));
+        if (args[0].is_list()) return CfpValue::Int((long long)args[0].as_list()->items.size());
+        rt.rt_err(ln, "len 只接受字符或列表", "len expects string or list");
+        return CfpValue::Nil();
+    }
+    if (name == "str") {
+        if (!need(1)) return CfpValue::Nil();
+        return CfpValue::Str(args[0].to_text());
+    }
+    if (name == "int") {
+        if (!need(1)) return CfpValue::Nil();
+        const CfpValue &v = args[0];
+        if (v.is_int()) return v;
+        if (v.is_bool()) return CfpValue::Int(v.as_bool() ? 1 : 0);
+        if (v.is_float()) return CfpValue::Int((long long)v.as_float());
+        if (v.is_str()) {
+            string t = cfp_trim(v.as_str());
+            char *endp = nullptr;
+            long long x = strtoll(t.c_str(), &endp, 10);
+            if (endp && *endp == '\0' && !t.empty()) return CfpValue::Int(x);
+            rt.rt_err(ln, "无法把「" + v.as_str() + "」转成整数", "cannot convert to int");
+            return CfpValue::Nil();
+        }
+        rt.rt_err(ln, "int 不支持这个类型", "int unsupported type");
+        return CfpValue::Nil();
+    }
+    if (name == "float") {
+        if (!need(1)) return CfpValue::Nil();
+        const CfpValue &v = args[0];
+        if (v.is_float()) return v;
+        if (v.is_int()) return CfpValue::Float((double)v.as_int());
+        if (v.is_bool()) return CfpValue::Float(v.as_bool() ? 1.0 : 0.0);
+        if (v.is_str()) {
+            string t = cfp_trim(v.as_str());
+            char *endp = nullptr;
+            double x = strtod(t.c_str(), &endp);
+            if (endp && *endp == '\0' && !t.empty()) return CfpValue::Float(x);
+            rt.rt_err(ln, "无法把「" + v.as_str() + "」转成浮点", "cannot convert to float");
+            return CfpValue::Nil();
+        }
+        rt.rt_err(ln, "float 不支持这个类型", "float unsupported type");
+        return CfpValue::Nil();
+    }
+    if (name == "abs") {
+        if (!need(1)) return CfpValue::Nil();
+        const CfpValue &v = args[0];
+        if (v.is_int()) return CfpValue::Int(v.as_int() < 0 ? -v.as_int() : v.as_int());
+        if (v.is_float()) return CfpValue::Float(fabs(v.as_float()));
+        rt.rt_err(ln, "abs 只接受数字", "abs expects number");
+        return CfpValue::Nil();
+    }
+    if (name == "min" || name == "max") {
+        vector<CfpValue> pool;
+        if (args.size() == 1 && args[0].is_list()) pool = args[0].as_list()->items;
+        else pool = args;
+        if (pool.empty()) {
+            rt.rt_err(ln, name + " 没有可比较的元素", name + " of empty sequence");
+            return CfpValue::Nil();
+        }
+        for (auto &x : pool) {
+            if (!x.is_number()) {
+                rt.rt_err(ln, name + " 只能比较数字", name + " expects numbers");
+                return CfpValue::Nil();
+            }
+        }
+        CfpValue best = pool[0];
+        for (size_t i = 1; i < pool.size(); i++) {
+            double a = pool[i].as_float();
+            double b = best.as_float();
+            bool better = (name == "min") ? (a < b) : (a > b);
+            if (better) best = pool[i];
+        }
+        return best;
+    }
+    if (name == "round") {
+        if (args.size() != 1 && args.size() != 2) {
+            rt.rt_err(ln, "round 需要 1 或 2 个参数", "round expects 1 or 2 args");
+            return CfpValue::Nil();
+        }
+        double x = args[0].as_float();
+        long long nd = args.size() == 2 ? (args[1].is_int() ? args[1].as_int() : (long long)args[1].as_float()) : 0;
+        double scale = pow(10.0, (double)nd);
+        double v = x * scale;
+        double r = (v >= 0) ? floor(v + 0.5) : ceil(v - 0.5);
+        r = r / scale;
+        if (nd <= 0) return CfpValue::Int((long long)r);
+        return CfpValue::Float(r);
+    }
+    if (name == "range") {
+        if (args.size() < 1 || args.size() > 3) {
+            rt.rt_err(ln, "range 需要 1~3 个参数", "range expects 1-3 args");
+            return CfpValue::Nil();
+        }
+        long long a = 0, b = 0, step = 1;
+        for (auto &x : args) {
+            if (!x.is_int()) {
+                rt.rt_err(ln, "range 的参数必须是整数", "range args must be integers");
+                return CfpValue::Nil();
+            }
+        }
+        if (args.size() == 1) { b = args[0].as_int(); }
+        else if (args.size() == 2) { a = args[0].as_int(); b = args[1].as_int(); }
+        else { a = args[0].as_int(); b = args[1].as_int(); step = args[2].as_int(); }
+        if (step == 0) {
+            rt.rt_err(ln, "range 步长不能为 0", "range step cannot be 0");
+            return CfpValue::Nil();
+        }
+        vector<CfpValue> items;
+        long long guard = 0;
+        if (step > 0) for (long long i = a; i < b; i += step) { items.push_back(CfpValue::Int(i)); if (++guard > 10000000) break; }
+        else for (long long i = a; i > b; i += step) { items.push_back(CfpValue::Int(i)); if (++guard > 10000000) break; }
+        return CfpValue::List(items);
+    }
+    if (name == "list") {
+        if (args.empty()) return CfpValue::List({});
+        if (args.size() != 1) {
+            rt.rt_err(ln, "list 需要 0 或 1 个参数", "list expects 0 or 1 args");
+            return CfpValue::Nil();
+        }
+        if (args[0].is_list()) return CfpValue::List(args[0].as_list()->items);
+        if (args[0].is_str()) {
+            const string &str = args[0].as_str();
+            vector<CfpValue> items;
+            size_t pos = 0;
+            while (pos < str.size()) {
+                size_t st = pos;
+                u8_dec(str, pos);
+                items.push_back(CfpValue::Str(str.substr(st, pos - st)));
+            }
+            return CfpValue::List(items);
+        }
+        rt.rt_err(ln, "list 只接受字符或列表", "list expects string or list");
+        return CfpValue::Nil();
+    }
+    if (name == "sum") {
+        if (!need(1)) return CfpValue::Nil();
+        if (!args[0].is_list()) {
+            rt.rt_err(ln, "sum 需要列表", "sum expects list");
+            return CfpValue::Nil();
+        }
+        double fsum = 0;
+        long long isum = 0;
+        bool all_int = true;
+        for (auto &x : args[0].as_list()->items) {
+            if (x.is_int()) isum += x.as_int();
+            else if (x.is_number()) { all_int = false; fsum += x.as_float(); }
+            else {
+                rt.rt_err(ln, "sum 只能累加数字", "sum expects numbers");
+                return CfpValue::Nil();
+            }
+        }
+        if (all_int) return CfpValue::Int(isum);
+        return CfpValue::Float(fsum + (double)isum);
+    }
+    if (name == "ord") {
+        if (!need(1)) return CfpValue::Nil();
+        if (!args[0].is_str() || args[0].as_str().empty()) {
+            rt.rt_err(ln, "ord 需要一个非空字符", "ord expects a non-empty string");
+            return CfpValue::Nil();
+        }
+        size_t pos = 0;
+        int cp = u8_dec(args[0].as_str(), pos);
+        return CfpValue::Int(cp);
+    }
+    if (name == "chr") {
+        if (!need(1)) return CfpValue::Nil();
+        if (!args[0].is_int()) {
+            rt.rt_err(ln, "chr 需要整数", "chr expects integer");
+            return CfpValue::Nil();
+        }
+        string out;
+        u8_app(out, (int)args[0].as_int());
+        return CfpValue::Str(out);
+    }
+
+    rt.rt_err(ln, "未知内建函数 " + name, "unknown builtin " + name);
+    return CfpValue::Nil();
+}
+
+/* ---------- 对外求值入口 ---------- */
+
+CfpValue cfp_eval(Runtime &rt, const string &expr, int ln, CfpVarEnv *local, bool *ok) {
+    size_t before = rt.err_cn.size();
+    if (expr.empty()) {
+        if (ok) *ok = true;
+        return CfpValue::Nil();
+    }
+    ExprParser ep(rt, expr, ln, local);
+    CfpValue v = ep.parse();
+
+    size_t rest = ep.p;
+    while (rest < expr.size() && isspace((unsigned char)expr[rest])) rest++;
+    if (rest < expr.size())
+        rt.rt_err(ln, "表达式写法错误：" + expr, "invalid expression: " + expr);
+
+    if (ok) *ok = (rt.err_cn.size() == before);
+    return v;
+}
+
+/* ============================================================
+   9. 函数调用
+   ============================================================ */
+
+CfpValue cfp_call_function(Runtime &rt, const string &name, vector<CfpValue> args, int ln, CfpVarEnv *caller) {
+    (void)caller;   // 保留参数位，方便以后做闭包
+    auto it = rt.funcs.find(name);
+    if (it == rt.funcs.end()) {
+        rt.rt_err(ln, "变量「" + name + "」没有定义，或函数不存在",
+                  "undefined variable or function '" + name + "'");
+        return CfpValue::Nil();
+    }
+
+    FuncInfo &info = it->second;
+    if (args.size() != info.params.size()) {
+        rt.rt_err(ln, "函数 " + name + " 需要 " + to_string(info.params.size()) + " 个参数，实际给了 " + to_string(args.size()) + " 个",
+                  "function " + name + " expects " + to_string(info.params.size()) + " args, got " + to_string(args.size()));
+        return CfpValue::Nil();
+    }
+
+    rt.depth++;
+    if (rt.depth > CFP_MAX_DEPTH) {
+        rt.depth--;
+        rt.rt_err(ln, "函数 " + name + " 递归太深（超过 " + to_string(CFP_MAX_DEPTH) + " 层）",
+                  "recursion too deep in " + name);
+        return CfpValue::Nil();
+    }
+
+    CfpVarEnv local;
+    bool ok = true;
+    for (size_t k = 0; k < info.params.size(); k++) {
+        auto c = cfp_cast(rt, ln, info.params[k].first, args[k], "参数 " + info.params[k].second + " ");
+        if (!c.second) { ok = false; break; }
+        local[info.params[k].second] = c.first;
+    }
+
+    CfpValue result = CfpValue::Nil();
+    if (ok) {
+        try {
+            cfp_exec_block(rt, info.body, &local);
+        } catch (ReturnSignal &r) {
+            result = r.val;
+        } catch (BreakSignal &) {
+            rt.rt_err(ln, "函数 " + name + " 里 break 没有对应的循环", "break outside loop in " + name);
+        }
+    }
+    rt.depth--;
+    return result;
+}
+
+/* ============================================================
+   10. 语句执行
+   ============================================================ */
+
+void cfp_exec_block(Runtime &rt, const vector<StmtPtr> &ast, CfpVarEnv *local) {
+    for (auto &st : ast) cfp_exec_stmt(rt, st, local);
+}
+
+void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
+    int ln = st->ln;
+
+    switch (st->kind) {
+
+    case SK::Decl: {
+        bool ok = true;
+        CfpValue v = cfp_eval(rt, st->expr, ln, local, &ok);
+        if (!ok) return;
+        auto c = cfp_cast(rt, ln, st->type_name, v, st->type_name + " 变量 " + st->name + " ");
+        if (!c.second) return;
+        if (local) (*local)[st->name] = c.first;
+        else rt.setv(st->name, c.first);
+        return;
+    }
+
+    case SK::Assign: {
+        CfpVarEnv &scope = local ? *local : rt.env;
+        if (!scope.count(st->name) && !rt.env.count(st->name)) {
+            rt.rt_err(ln, "变量「" + st->name + "」没有定义，请先用类型声明",
+                      "variable '" + st->name + "' not defined");
+            return;
+        }
+        bool ok = true;
+        CfpValue v = cfp_eval(rt, st->expr, ln, local, &ok);
+        if (!ok) return;
+
+        if (!st->op.empty()) {
+            CfpValue base = (scope.count(st->name) ? scope[st->name] : rt.env[st->name]);
+            bool ok2 = true;
+            v = arith(rt, ln, st->op, base, v, &ok2);
+            if (!ok2) return;
+        }
+
+        if (local && local->count(st->name)) (*local)[st->name] = v;
+        else rt.setv(st->name, v);
+        return;
+    }
+
+    case SK::Print: {
+        string line;
+        for (auto &item : st->items) {
+            bool ok = true;
+            CfpValue v = cfp_eval(rt, item, ln, local, &ok);
+            if (!ok) return;
+            line += v.to_text();
+        }
+        DrawCmd d;
+        d.text = line;
+        d.y = rt.print_y;
+        rt.draw_cmds.push_back(d);
+        rt.print_y += 30;
+        return;
+    }
+
+    case SK::If: {
+        for (auto &br : st->branches) {
+            if (br.is_else) {
+                cfp_exec_block(rt, br.body, local);
+                return;
+            }
+            bool ok = true;
+            CfpValue v = cfp_eval(rt, br.cond, ln, local, &ok);
+            if (!ok) return;
+            if (v.truthy()) {
+                cfp_exec_block(rt, br.body, local);
+                return;
+            }
+        }
+        return;
+    }
+
+    case SK::Loop: {
+        string cond = cfp_trim(st->cond);
+        long long times = -1;
+        bool has_times = false;
+
+        if (cfp_is_all_digits(cond)) {
+            times = atoll(cond.c_str());
+            has_times = true;
+        } else if (cfp_is_ident(cond)) {
+            bool ok = true;
+            CfpValue v = cfp_eval(rt, cond, ln, local, &ok);
+            if (ok && v.is_int()) {
+                times = v.as_int();
+                has_times = true;
+            }
+        }
+
+        if (has_times) {
+            for (long long k = 0; k < times; k++) {
+                try { cfp_exec_block(rt, st->body, local); }
+                catch (BreakSignal &) { break; }
+            }
+            return;
+        }
+
+        rt.loop_count = 0;
+        for (;;) {
+            bool ok = true;
+            CfpValue v = cfp_eval(rt, cond, ln, local, &ok);
+            if (!ok) return;
+            if (!v.truthy()) break;
+            rt.loop_count++;
+            if (rt.loop_count > CFP_MAX_LOOP) {
+                rt.rt_err(ln, "循环执行次数过多，可能是死循环", "possible infinite loop");
+                return;
+            }
+            try { cfp_exec_block(rt, st->body, local); }
+            catch (BreakSignal &) { break; }
+        }
+        return;
+    }
+
+    case SK::Break:
+        throw BreakSignal{};
+
+    case SK::Pass:
+        return;
+
+    case SK::Return: {
+        if (st->expr.empty()) throw ReturnSignal{CfpValue::Nil()};
+        bool ok = true;
+        CfpValue v = cfp_eval(rt, st->expr, ln, local, &ok);
+        if (!ok) throw ReturnSignal{CfpValue::Nil()};
+        throw ReturnSignal{v};
+    }
+
+    case SK::FuncDef: {
+        FuncInfo fi;
+        fi.params = st->params;
+        fi.body = st->body;
+        rt.funcs[st->name] = fi;
+        return;
+    }
+
+    case SK::Call: {
+        bool ok = true;
+        cfp_eval(rt, st->expr, ln, local, &ok);
+        return;
+    }
+
+    case SK::Group:
+        cfp_exec_block(rt, st->body, local);
+        return;
+    }
+}
+
+/* ============================================================
+   11. 命令行入口
+   ============================================================ */
+
+static bool read_all(const char *path, string &out) {
+    ifstream fin(path, ios::binary);
+    if (!fin) return false;
+    stringstream ss;
+    ss << fin.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        cout << "CFP 解释器 (C++ 版)\n";
+        cout << "用法：\n";
+        cout << "  cfp <源码.cfp>     运行源码文件\n";
+        cout << "  cfp -c \"CFP代码\"   直接运行一段代码\n";
+        return 0;
+    }
+
+    string code;
+    if (string(argv[1]) == "-c") {
+        if (argc < 3) {
+            cerr << "错误：-c 后面要跟一段 CFP 代码\n";
+            return 1;
+        }
+        code = argv[2];
+    } else {
+        if (!read_all(argv[1], code)) {
+            cerr << "错误：打不开文件：" << argv[1] << "\n";
+            return 1;
+        }
+    }
+
+    RunResult r = cfp_run(code);
+
+    for (auto &d : r.draw_cmds) cout << d.text << "\n";
+    if (!r.draw_cmds.empty() && !r.output_text.empty()) cout << "\n";
+    cout << r.output_text << "\n";
+    return 0;
+}
+//（注：内容由AI生成）
