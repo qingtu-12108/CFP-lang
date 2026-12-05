@@ -69,6 +69,8 @@ using CfpVarEnv = map<string, CfpValue>;
 
 struct BreakSignal {};
 
+struct ContinueSignal {};
+
 struct ReturnSignal {
     CfpValue val;
 };
@@ -90,7 +92,7 @@ struct DrawCmd {
    ============================================================ */
 
 enum class SK {
-    Decl, Assign, Print, If, Loop, Break, Pass, Return, FuncDef, Call, Group
+    Decl, Assign, SetIndex, Print, If, Loop, LoopCount, LoopIter, LoopCFor, Break, Continue, Pass, Return, FuncDef, Call, Group
 };
 
 struct Stmt;
@@ -108,14 +110,18 @@ struct Stmt {
 
     string type_name;   // Decl
     string name;        // Decl / Assign / FuncDef / Call
-    string expr;        // Decl / Assign / Return
+    string expr;        // Decl / Assign / SetIndex / Return
     string op;          // Assign : "+" "-" "*" "/"
 
-    vector<string> items;              // Print
+    vector<string> items;              // Print / SetIndex（下标链）
     vector<IfBranch> branches;         // If
-    string cond;                       // Loop
+    string cond;                       // Loop / SetIndex（下表表达式）
     vector<StmtPtr> body;              // Loop / FuncDef / Group
-    vector<pair<string, string>> params;  // FuncDef : (类型, 名字)
+    vector<pair<string, string>> params;  // FuncDef : (类型, 名字)，类型为空 = 模板形参
+
+    string init_expr;   // LoopCFor : 初值表达式
+    string upd_op;      // LoopCFor : 更新运算符 "+" "=" ...
+    string upd_expr;    // LoopCFor : 更新表达式
 };
 
 /* ============================================================

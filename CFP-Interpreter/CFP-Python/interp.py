@@ -10,7 +10,7 @@ import re
 # 1. 基础常量
 # ============================================================
 
-TYPE_WORDS = ("整数", "浮点", "布尔", "字符")
+TYPE_WORDS = ("整数", "浮点", "布尔", "字符", "列表")
 
 # 全角 -> 半角（仅引号外生效）
 FULL2HALF = {
@@ -21,10 +21,98 @@ FULL2HALF = {
 }
 
 # 允许在表达式里使用的安全内建函数
+def _cfp_sorted(x):
+    return sorted(x)
+
+
+def _cfp_reversed(x):
+    return list(reversed(x))
+
+
+def _cfp_enumerate(x):
+    return list(enumerate(x))
+
+
+def _cfp_zip(*args):
+    return list(zip(*args))
+
+
+def _cfp_append(lst, v):
+    """给列表加一个元素，原地修改，返回这个列表本身"""
+    lst.append(v)
+    return lst
+
+
+def _cfp_pop(lst, i=-1):
+    return lst.pop(i)
+
+
+def _cfp_insert(lst, i, v):
+    lst.insert(i, v)
+    return lst
+
+
+def _cfp_remove(lst, v):
+    lst.remove(v)
+    return lst
+
+
+def _cfp_sort(lst, reverse=False):
+    lst.sort(reverse=reverse)
+    return lst
+
+
+def _cfp_reverse(lst):
+    lst.reverse()
+    return lst
+
+
+def _cfp_appender(lst, v):
+    lst.append(v)
+    return lst
+
+
+def _cfp_inserter(lst, i, v):
+    lst.insert(i, v)
+    return lst
+
+
+def _cfp_remover(lst, v):
+    lst.remove(v)
+    return lst
+
+
+def _cfp_popper(lst, i=-1):
+    return lst.pop(i)
+
+
+def _cfp_sorter(lst, reverse=False):
+    lst.sort(reverse=reverse)
+    return lst
+
+
+def _cfp_reverser(lst):
+    lst.reverse()
+    return lst
+
+
 SAFE_BUILTINS = {
+    # 英文
     "len": len, "str": str, "int": int, "float": float,
     "abs": abs, "min": min, "max": max, "round": round,
-    "range": range, "list": list, "sum": sum, "ord": ord, "chr": chr,
+    "range": lambda *a: list(range(*a)), "list": list, "sum": sum, "ord": ord, "chr": chr,
+    "sorted": _cfp_sorted, "reversed": _cfp_reversed,
+    "enumerate": _cfp_enumerate, "zip": _cfp_zip, "bool": bool,
+    # 英文函数形式（对列表做操作）
+    "append": _cfp_appender, "insert": _cfp_inserter, "remove": _cfp_remover,
+    "pop": _cfp_popper, "sort": _cfp_sorter, "reverse": _cfp_reverser,
+    # 中文别名（教学友好）
+    "长度": len, "转文本": str, "转字符": str, "转整数": int, "转浮点": float,
+    "绝对值": abs, "最大值": max, "最小值": min, "求和": sum,
+    "范围": lambda *a: list(range(*a)),
+    "排序": _cfp_sorted, "反转": _cfp_reversed, "取整": round,
+    "添加": _cfp_append, "删除": _cfp_remove, "插入": _cfp_insert,
+    "弹出": _cfp_pop, "倒序": _cfp_reverse, "正序": _cfp_sort,
 }
 
 
@@ -33,6 +121,10 @@ SAFE_BUILTINS = {
 # ============================================================
 
 class BreakSignal(Exception):
+    pass
+
+
+class ContinueSignal(Exception):
     pass
 
 
@@ -52,7 +144,7 @@ class Runtime:
         self.err_cn = []
         self.err_en = []
         self.draw_cmds = []
-        self.print_y = 24
+        self.print_y = 0
         self.depth = 0       # 函数递归深度
         self.loop_count = 0  # 循环次数保护
 
@@ -100,6 +192,15 @@ def strip_comment_and_normalize(text, state):
     while i < n:
         ch = text[i]
 
+        # ---------- 块注释优先：里面的引号、括号全部忽略 ----------
+        if state["in_block"]:
+            if is_at(ch) and i + 1 < n and is_at(text[i + 1]):
+                state["in_block"] = False
+                i += 2
+                continue
+            i += 1
+            continue
+
         # ---------- 引号内原样保留 ----------
         if quote is not None:
             if ch == quote:
@@ -127,14 +228,6 @@ def strip_comment_and_normalize(text, state):
             continue
 
         # ---------- 注释 ----------
-        if state["in_block"]:
-            if is_at(ch) and i + 1 < n and is_at(text[i + 1]):
-                state["in_block"] = False
-                i += 2
-                continue
-            i += 1
-            continue
-
         if is_at(ch):
             paired = (i + 1 < n and is_at(text[i + 1]))
             if paired:
@@ -154,6 +247,10 @@ def strip_comment_and_normalize(text, state):
 
         # ---------- 全角转半角 / 逻辑符 ----------
         if ch in ("!", "！"):
+            if i + 1 < n and text[i + 1] == "=":
+                out.append(" != ")
+                i += 2
+                continue
             out.append(" not ")
             i += 1
             continue
@@ -174,8 +271,18 @@ def strip_comment_and_normalize(text, state):
             i += 1
             continue
 
-        out.append(to_half(ch))
-        i += 1
+        # ---------- 中文逻辑词 -> and / or / not ----------
+        for src, dst in (("并且", " and "), ("或者", " or "),
+                         ("且", " and "), ("或", " or "),
+                         ("与", " and "), ("非", " not ")):
+            if text.startswith(src, i):
+                out.append(dst)
+                i += len(src)
+                break
+        else:
+            out.append(to_half(ch))
+            i += 1
+        continue
 
     return "".join(out).strip()
 
@@ -273,28 +380,32 @@ def build_tree(lines, rt):
 # 6. 语法解析：建树 -> AST
 # ============================================================
 
+def tight_block_header(text):
+    """把 「如果 (x)」「否则 如果 (x)」「循环 (x)」 里的空格压成 如果(x)，
+    只压关键字和左括号之间的空格，括号里面的内容不动"""
+    t = re.sub(r"^(否则)\s*(如果)\s*\(", r"否则如果(", text.strip())
+    t = re.sub(r"^(如果|否则如果|循环|for)\s*\(", lambda m: m.group(1) + "(", t)
+    return t
+
+
 def parse_params(param_str, ln, rt):
-    """解析 形参：字符 msg, 整数 line"""
+    """解析形参。写类型就查类型；只写变量名 = 模板形参，任何值都能代入"""
     if not param_str.strip():
         return []
-    parts = [p.strip() for p in param_str.split(",")]
+    parts = [p.strip() for p in split_top_level(param_str, ",")]
     params = []
     for p in parts:
         if not p:
             continue
         ptype = None
         for t in TYPE_WORDS:
-            if p.startswith(t):
+            if p.startswith(t) and p[len(t):].strip():
                 ptype = t
                 break
-        if ptype is None:
-            rt.err(ln,
-                   f"形参「{p}」缺少类型，必须写成 字符 msg 这种格式（整数/浮点/布尔/字符）",
-                   f"parameter '{p}' missing type (integer/float/boolean/char)")
-            return None
-        name = p[len(ptype):].strip()
-        if not name:
-            rt.err(ln, f"形参「{p}」缺少变量名", f"parameter '{p}' missing name")
+        name = p[len(ptype):].strip() if ptype else p
+        if not name or not IDENT_RE.match(name):
+            rt.err(ln, f"形参「{p}」写得不对，要写变量名，或者 类型 变量名",
+                   f"bad parameter '{p}'")
             return None
         params.append({"type": ptype, "name": name})
     return params
@@ -303,8 +414,27 @@ def parse_params(param_str, ln, rt):
 IDENT_RE = re.compile(r"^[\w\u4e00-\u9fff]+$")
 
 
+FUNC_PREFIX_RE = re.compile(r"^(函数|定义|func|def)\s+")
+
+
+def bad_func_header(text):
+    """函数头前面写了 函数/定义/返回类型：这种写法已禁用"""
+    if not text.endswith(")"):
+        return None
+    lp = text.find("(")
+    if lp <= 0:
+        return None
+    head = text[:lp].strip()
+    if FUNC_PREFIX_RE.match(head):
+        return head
+    for t in TYPE_WORDS:
+        if head.startswith(t) and IDENT_RE.match(head[len(t):].strip()):
+            return head
+    return None
+
+
 def match_func_header(text):
-    """判断是不是 函数名(参数) 结构。返回 (name, param_str) 或 None"""
+    """只认 函数名(参数) 这种裸写法"""
     if not text.endswith(")"):
         return None
     lp = text.find("(")
@@ -320,6 +450,22 @@ def match_func_header(text):
     return name, param_str
 
 
+CALL_TARGET_RE = re.compile(r"^[\w\u4e00-\u9fff]+(?:\s*\.\s*[\w\u4e00-\u9fff]+)*$")
+
+
+def match_call_text(text):
+    """判断是不是一条调用语句：f(x) 或 对象.方法(x)"""
+    if not text.endswith(")"):
+        return None
+    lp = text.find("(")
+    if lp <= 0:
+        return None
+    target = text[:lp].strip()
+    if not CALL_TARGET_RE.match(target):
+        return None
+    return target
+
+
 def parse_body(node_list, rt):
     """把节点列表解析为 AST 语句列表"""
     ast = []
@@ -331,8 +477,9 @@ def parse_body(node_list, rt):
         # ---------- 代码行 ----------
         if node["t"] == "code":
             s, ln = node["s"], node["ln"]
+            s_tight = tight_block_header(s)
             # 如果 / 循环 / 函数 头部，但后面没有块
-            if s.startswith("如果(") or s.startswith("循环(") or s.startswith("for("):
+            if s_tight.startswith("如果(") or s_tight.startswith("循环(") or s_tight.startswith("for("):
                 rt.err(ln, f"「{s}」后面缺少代码块 {{ }}", f"'{s}' missing block {{ }}")
                 i += 1
                 continue
@@ -350,7 +497,7 @@ def parse_body(node_list, rt):
         blk = node
         header = blk["header"]
         ln = header["ln"] if header else blk["ln"]
-        hs = header["s"] if header else ""
+        hs = tight_block_header(header["s"]) if header else ""
 
         # 1) 如果
         if hs.startswith("如果("):
@@ -381,7 +528,32 @@ def parse_body(node_list, rt):
             ast.append({"t": "if", "ln": ln, "branches": branches})
             continue
 
-        # 2) 循环 / for
+        # 关键字后面忘了括号
+        for kw in ("如果", "否则如果", "循环", "for"):
+            if hs == kw or (hs.startswith(kw) and "(" not in hs and
+                            not re.match(r"^(循环|for)\s+", hs)):
+                rt.err(ln, f"「{kw}」后面要写括号，例如 {kw}(条件) {{ }}",
+                       f"'{kw}' needs parentheses")
+                i += 1
+                break
+        else:
+            pass
+        if hs == "如果" or (hs.startswith("如果") and "(" not in hs):
+            i += 1
+            continue
+
+        # 2a) 不带括号的写法不再支持，给一句提示
+        m_bad = re.match(
+            r"^(循环|for)\s+([\w\u4e00-\u9fff]+)\s+(?:从|在|in)", hs)
+        if m_bad:
+            rt.err(ln,
+                   f"循环要写成括号形式：循环(10)、循环(条件)、"
+                   f"循环(整数 i = 1, i <= 10, i += 1)、循环(i in 列表)",
+                   "loop header must use parentheses")
+            i += 1
+            continue
+
+        # 2) 循环 / for（括号里三种：次数 / 条件 / 三段的 for）
         if hs.startswith("循环(") or hs.startswith("for("):
             kw = "循环(" if hs.startswith("循环(") else "for("
             rp = hs.rfind(")")
@@ -395,11 +567,44 @@ def parse_body(node_list, rt):
                 i += 1
                 continue
             body = parse_body(blk["body"], rt)
+
+            # 遍历：循环(i in 列表) / 循环(i 在 列表)
+            m_iter = re.match(r"^([\w\u4e00-\u9fff]+)\s+(?:in|在)\s+(.+)$", cond)
+            if m_iter:
+                ast.append({"t": "loop_iter", "ln": ln,
+                            "var": m_iter.group(1).strip(),
+                            "iter": m_iter.group(2).strip(),
+                            "body": body})
+                i += 1
+                continue
+            parts = split_top_level(cond, ",")
+            if len(parts) == 3:
+                init_txt, cond_txt, upd_txt = (x.strip() for x in parts)
+                if not cond_txt or not upd_txt:
+                    rt.err(ln, "循环(初值, 条件, 更新) 三段都要写",
+                           "for-loop needs three parts")
+                    i += 1
+                    continue
+                ast.append({"t": "loop_cfor", "ln": ln,
+                            "init": parse_statement(init_txt, ln, rt),
+                            "cond": cond_txt,
+                            "update": parse_statement(upd_txt, ln, rt),
+                            "body": body})
+                i += 1
+                continue
+
             ast.append({"t": "loop", "ln": ln, "cond": cond, "body": body})
             i += 1
             continue
 
-        # 3) 函数定义
+        # 3) 函数定义（不许写 函数/定义/返回类型 前缀）
+        bad = bad_func_header(hs)
+        if bad is not None:
+            rt.err(ln,
+                   f"函数定义别写「{bad}」这种前缀，直接写 名字(参数) {{ }}，例如 加(a, b) {{ 返回 a + b }}",
+                   "no prefix before function name, write name(params) { }")
+            i += 1
+            continue
         m = match_func_header(hs)
         if m is not None:
             name, param_str = m
@@ -471,12 +676,43 @@ def find_top_eq(s):
     return -1
 
 
+def parse_index_chain(text):
+    """a[0][1] -> ("a", ["0", "1"])；不是这个形状就返回 None"""
+    text = text.strip()
+    m = re.match(r"^[\w\u4e00-\u9fff]+", text)
+    if not m:
+        return None
+    name = text[:m.end()]
+    i = m.end()
+    indices = []
+    while i < len(text) and text[i] == "[":
+        depth = 0
+        j = i
+        while j < len(text):
+            if text[j] == "[":
+                depth += 1
+            elif text[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= len(text):
+            return None
+        indices.append(text[i + 1:j].strip())
+        i = j + 1
+    if i != len(text) or not indices:
+        return None
+    return name, indices
+
+
 def parse_statement(s, ln, rt):
     """解析单条语句"""
-    # 控制
-    if s == "break":
+    # 控制（中英双写）
+    if s in ("break", "跳出", "退出循环"):
         return {"t": "break", "ln": ln}
-    if s == "pass":
+    if s in ("跳过", "跳过本次", "continue"):
+        return {"t": "continue", "ln": ln}
+    if s in ("pass", "什么都不做"):
         return {"t": "pass", "ln": ln}
 
     # 返回 / return
@@ -534,15 +770,19 @@ def parse_statement(s, ln, rt):
         if not left or not right:
             rt.err(ln, "赋值语句左边或右边为空", "assignment with empty side")
             return None
-        if not IDENT_RE.match(left):
-            rt.err(ln, f"赋值左边「{left}」不是合法变量名",
-                   f"invalid assignment target '{left}'")
-            return None
-        return {"t": "assign", "ln": ln, "name": left, "expr": right, "op": op}
+        if IDENT_RE.match(left):
+            return {"t": "assign", "ln": ln, "name": left, "expr": right, "op": op}
+        chain = parse_index_chain(left)
+        if chain is not None:
+            iname, idxs = chain
+            return {"t": "setitem", "ln": ln, "name": iname,
+                    "indices": idxs, "expr": right, "op": op}
+        rt.err(ln, f"赋值左边「{left}」不是合法变量名或列表下标",
+               f"invalid assignment target '{left}'")
+        return None
 
-    # 函数调用语句
-    m = match_func_header(s)
-    if m is not None:
+    # 函数调用语句（含 列表.添加() 这种 对象.方法 形式）
+    if match_call_text(s) is not None:
         return {"t": "call", "ln": ln, "text": s}
 
     rt.err(ln, f"无法识别的语句「{s}」", f"unrecognized statement '{s}'")
@@ -568,10 +808,9 @@ def cast_value(rt, ln, type_name, value, where="变量"):
         if isinstance(value, int):
             return value, True
         if isinstance(value, float):
-            rt.rt_err(ln, f"{where}必须是整数，不能是小数 {value}",
-                      f"{where}must be integer, not float {value}")
-            return None, False
-        rt.rt_err(ln, f"{where}必须是整数，实际是 {type(value).__name__}",
+            # 小数赋值给整数：保留整数位（截断）
+            return int(value), True
+        rt.rt_err(ln, f"{where}只能装整数，不能装 {type(value).__name__}",
                   f"{where}must be integer, got {type(value).__name__}")
         return None, False
 
@@ -601,6 +840,13 @@ def cast_value(rt, ln, type_name, value, where="变量"):
                   "char variable needs quoted text")
         return None, False
 
+    if type_name == "列表":
+        if isinstance(value, list):
+            return value, True
+        rt.rt_err(ln, f"{where}要求列表，实际是 {type(value).__name__}",
+                  f"{where} expects a list")
+        return None, False
+
     rt.rt_err(ln, f"未知类型 {type_name}", f"unknown type {type_name}")
     return None, False
 
@@ -614,6 +860,9 @@ def make_namespace(rt, local_env, ln=0):
     ns.update(rt.env)
     if local_env:
         ns.update(local_env)
+    ns["真"] = True
+    ns["假"] = False
+    ns["空"] = None
     ns["__builtins__"] = SAFE_BUILTINS
     for fname in rt.funcs:
         if IDENT_RE.match(fname):
@@ -625,9 +874,195 @@ def make_namespace(rt, local_env, ln=0):
     return ns
 
 
+METHOD_ALIAS = {
+    # 列表
+    "添加": "append", "追加": "append", "插入": "insert", "删除": "remove",
+    "弹出": "pop", "正序": "sort", "排序": "sort", "倒序": "reverse", "反转": "reverse",
+    "清空": "clear", "复制": "copy", "扩展": "extend", "计数": "count",
+    "查找位置": "index", "位置": "index",
+    # 字符
+    "去空格": "strip", "大写": "upper", "小写": "lower", "替换": "replace",
+    "切分": "split", "分割": "split", "连接": "join", "查找": "find",
+    "开头是": "startswith", "结尾是": "endswith",
+}
+
+# 乘方：底数里的负号先算，-2^2 -> (-2)^2 = 4
+POW_NEG = re.compile(
+    r"(?<![\w\u4e00-\u9fff)\]\"''])-"
+    r"(\d+(?:\.\d+)?|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\^")
+
+SINGLE_EQ = re.compile(r"(?<![=<>!])=(?!=)")
+
+
+def eq_to_double(text):
+    """表达式里的单个 = 视为相等，换成 ==（引号里的不动）"""
+    out = []
+    i, n = 0, len(text)
+    quote = None
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == quote and (i == 0 or text[i - 1] != "\\"):
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "=":
+            if i + 1 < n and text[i + 1] == "=":
+                out.append("==")
+                i += 2
+                continue
+            prev = text[i - 1] if i > 0 else ""
+            if prev in "=<>!":
+                out.append("=")
+                i += 1
+                continue
+            out.append("==")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def replace_outside_quotes(text, old, new):
+    if old not in text:
+        return text
+    out = []
+    i = 0
+    quote = None
+    while i < len(text):
+        ch = text[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith(old, i):
+            out.append(new)
+            i += len(old)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def mask_strings(text):
+    """把引号里的内容抹成空格，只用来做语法检查"""
+    out = []
+    quote = None
+    for ch in text:
+        if quote is not None:
+            out.append(" ")
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(" ")
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+LIST_METHOD_NAMES = ("append", "insert", "remove", "sort", "reverse")
+
+
+def _find_receiver_start(s, dot):
+    """从 dot 往前找接收者的起点"""
+    i = dot - 1
+    while i >= 0 and s[i].isspace():
+        i -= 1
+    depth = 0
+    while i >= 0:
+        c = s[i]
+        if c in ")]":
+            depth += 1
+            i -= 1
+            continue
+        if c in "([":
+            if depth == 0:
+                break
+            depth -= 1
+            i -= 1
+            continue
+        if depth == 0 and (c.isspace() or c in "+-*/%<>=,!:&|^"):
+            break
+        i -= 1
+    return i + 1
+
+
+def rewrite_list_methods(expr):
+    """把 接收者.append(...) 改写为 append(接收者, ...)，让方法返回列表本身"""
+    changed = True
+    guard = 0
+    while changed and guard < 40:
+        changed = False
+        guard += 1
+        for name in LIST_METHOD_NAMES:
+            key = "." + name + "("
+            idx = expr.find(key)
+            while idx != -1:
+                start = _find_receiver_start(expr, idx)
+                if start > idx:
+                    idx = expr.find(key, idx + 1)
+                    continue
+                receiver = expr[start:idx].strip()
+                arg_open = idx + len(key) - 1
+                depth = 0
+                j = arg_open
+                while j < len(expr):
+                    if expr[j] == "(":
+                        depth += 1
+                    elif expr[j] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                if j >= len(expr):
+                    break
+                args = expr[arg_open + 1:j].strip()
+                if name in ("insert", "remove"):
+                    new = f"{name}({receiver}, {args})" if args else f"{name}({receiver})"
+                elif args:
+                    new = f"{name}({receiver}, {args})"
+                else:
+                    new = f"{name}({receiver})"
+                expr = expr[:start] + new + expr[j + 1:]
+                changed = True
+                break
+            if changed:
+                break
+    return expr
+
+
+def prepare_expr(expr):
+    """乘方符号 ^、中文方法名、都在这儿统一翻译"""
+    expr = POW_NEG.sub(lambda m: "(" + m.group(1) + ") ^", expr)
+    expr = replace_outside_quotes(expr, "^", "**")
+    for cn, en in METHOD_ALIAS.items():
+        expr = replace_outside_quotes(expr, "." + cn + "(", "." + en + "(")
+    expr = rewrite_list_methods(expr)
+    return expr
+
+
 def eval_expr(rt, expr, ln, local_env):
     if expr is None:
         return None
+    expr = replace_outside_quotes(expr, "不等于", "!=")
+    expr = replace_outside_quotes(expr, "等于", "==")
+    expr = prepare_expr(eq_to_double(expr))
     try:
         return eval(expr, make_namespace(rt, local_env, ln))
     except ReturnSignal:
@@ -650,8 +1085,30 @@ def eval_expr(rt, expr, ln, local_env):
         else:
             rt.rt_err(ln, f"表达式计算出错：{msg}", f"expression error: {msg}")
         return None
+    except AttributeError as e:
+        m = re.search(r"attribute '(.+?)'", str(e))
+        name = m.group(1) if m else str(e)
+        if name in ("append", "insert", "remove", "sort", "reverse", "pop", "clear",
+                    "copy", "extend", "count", "index"):
+            rt.rt_err(ln, f"这里不能这样调用 {name}，请检查是不是对不是列表的值用了列表方法",
+                      f"bad method call: {name}")
+        else:
+            rt.rt_err(
+                ln,
+                f"没有这个方法：{name}。列表能用 添加/插入/删除/弹出/正序/倒序/清空/复制/扩展/计数/查找位置；"
+                f"字符能用 去空格/大写/小写/替换/切分/连接/查找/开头是/结尾是",
+                f"unknown method: {name}")
+        return None
     except ZeroDivisionError:
         rt.rt_err(ln, "除数不能为 0", "division by zero")
+        return None
+    except IndexError:
+        rt.rt_err(ln, "下标越界：列表没有这个位置（从 0 开始数）",
+                  "list index out of range")
+        return None
+    except RecursionError:
+        rt.rt_err(ln, "递归太深了，检查一下函数是不是忘记写结束条件",
+                  "recursion too deep")
         return None
     except SyntaxError:
         rt.rt_err(ln, f"表达式写法错误：{expr}", f"invalid expression: {expr}")
@@ -669,8 +1126,19 @@ def eval_str_value(rt, expr, ln, local_env):
 
 def to_text(v):
     if isinstance(v, bool):
-        return "True" if v else "False"
+        return "真" if v else "假"
+    if isinstance(v, float) and v.is_integer() and abs(v) < 1e16:
+        return str(int(v))
+    if isinstance(v, list):
+        return "[" + ", ".join(_elem_text(x) for x in v) + "]"
     return str(v)
+
+
+def _elem_text(v):
+    """列表里的元素：字符带引号（和 Python 风格一致），其余照常"""
+    if isinstance(v, str):
+        return repr(v)
+    return to_text(v)
 
 
 # ============================================================
@@ -703,6 +1171,9 @@ def call_function(rt, name, args, caller_local, ln=0):
     local = {}
     ok = True
     for idx, p in enumerate(params):
+        if not p.get("type"):
+            local[p["name"]] = args[idx]
+            continue
         val, good = cast_value(rt, ln, p["type"], args[idx], where=f"参数 {p['name']} ")
         if not good:
             ok = False
@@ -744,6 +1215,62 @@ def exec_stmt(rt, stmt, local_env):
         return
 
     # ---------- 赋值 ----------
+    # ---------- 列表下标赋值 ----------
+    if t == "setitem":
+        scope = local_env if local_env is not None else rt.env
+        if stmt["name"] in scope:
+            base = scope[stmt["name"]]
+        elif stmt["name"] in rt.env:
+            base = rt.env[stmt["name"]]
+        else:
+            rt.rt_err(ln, f"变量「{stmt['name']}」没有定义，请先用类型声明",
+                      f"variable '{stmt['name']}' not defined")
+            return
+        if not isinstance(base, (list, dict, str)):
+            rt.rt_err(ln, f"「{stmt['name']}」不是列表，不能用下标赋值",
+                      f"'{stmt['name']}' is not a list")
+            return
+        # 一级一级往下走
+        cur = base
+        try:
+            for expr_i in stmt["indices"][:-1]:
+                k = eval_str_value(rt, expr_i, ln, local_env)
+                if k is None and rt.err_cn:
+                    return
+                cur = cur[k]
+        except Exception as e:
+            rt.rt_err(ln, f"下标取值失败：{e}", f"index failed: {e}")
+            return
+        base = cur
+        idx = eval_str_value(rt, stmt["indices"][-1], ln, local_env)
+        if idx is None and rt.err_cn:
+            return
+        v = eval_str_value(rt, stmt["expr"], ln, local_env)
+        if v is None and rt.err_cn:
+            return
+        if stmt["op"] is not None:
+            try:
+                cur = base[idx]
+            except Exception:
+                rt.rt_err(ln, f"下标 {idx} 越界", f"index {idx} out of range")
+                return
+            if stmt["op"] == "+":
+                v = cur + v
+            elif stmt["op"] == "-":
+                v = cur - v
+            elif stmt["op"] == "*":
+                v = cur * v
+            elif stmt["op"] == "/":
+                if v == 0:
+                    rt.rt_err(ln, "除数不能为 0", "division by zero")
+                    return
+                v = cur / v
+        try:
+            base[idx] = v
+        except Exception as e:
+            rt.rt_err(ln, f"下标赋值失败：{e}", f"index assignment failed: {e}")
+        return
+
     if t == "assign":
         cur_scope = local_env if local_env is not None else rt.env
         if stmt["name"] not in cur_scope and stmt["name"] not in rt.env:
@@ -780,10 +1307,10 @@ def exec_stmt(rt, stmt, local_env):
             if v is None and rt.err_cn:
                 return
             parts.append(to_text(v))
-        line = "".join(parts)
+        line = " ".join(parts)
         rt.draw_cmds.append({
             "text": line,
-            "x": 20,
+            "x": 0,
             "y": rt.print_y,
             "size": 24,
             "color": "#000000",
@@ -806,8 +1333,103 @@ def exec_stmt(rt, stmt, local_env):
         return
 
     # ---------- 循环 ----------
+    # ---------- 三段 for：循环(整数 i = 1, i <= 10, i += 1) ----------
+    if t == "loop_cfor":
+        if stmt["init"] is not None:
+            exec_stmt(rt, stmt["init"], local_env)
+            if rt.err_cn:
+                return
+        guard = 0
+        while True:
+            v = eval_str_value(rt, stmt["cond"], ln, local_env)
+            if v is None and rt.err_cn:
+                return
+            if not v:
+                break
+            try:
+                exec_block(rt, stmt["body"], local_env)
+            except BreakSignal:
+                break
+            except ContinueSignal:
+                pass
+            if stmt["update"] is not None:
+                exec_stmt(rt, stmt["update"], local_env)
+                if rt.err_cn:
+                    return
+            guard += 1
+            if guard > MAX_LOOP:
+                rt.rt_err(ln, "循环次数太多，可能忘了更新循环变量",
+                          "loop runs too many times")
+                return
+        return
+
+    # ---------- 计数循环：从 1 到 10（旧写法，保留执行） ----------
+    if t == "loop_count":
+        a = eval_str_value(rt, stmt["start"], ln, local_env)
+        if a is None and rt.err_cn:
+            return
+        b = eval_str_value(rt, stmt["end"], ln, local_env)
+        if b is None and rt.err_cn:
+            return
+        if not isinstance(a, int) or not isinstance(b, int):
+            rt.rt_err(ln, "从…到… 的两头必须是整数", "loop bounds must be integers")
+            return
+        scope = local_env if local_env is not None else rt.env
+        step = 1 if a <= b else -1
+        for k in range(a, b + step, step):
+            scope[stmt["var"]] = k
+            try:
+                exec_block(rt, stmt["body"], local_env)
+            except BreakSignal:
+                break
+            except ContinueSignal:
+                continue
+        return
+
+    # ---------- 遍历：循环 i 在 列表 ----------
+    if t == "loop_iter":
+        seq = eval_str_value(rt, stmt["iter"], ln, local_env)
+        if seq is None and rt.err_cn:
+            return
+        if not isinstance(seq, (list, str, range)):
+            rt.rt_err(ln, "遍历的对象必须是列表或字符", "cannot iterate this value")
+            return
+        scope = local_env if local_env is not None else rt.env
+        for item in list(seq):
+            scope[stmt["var"]] = item
+            try:
+                exec_block(rt, stmt["body"], local_env)
+            except BreakSignal:
+                break
+            except ContinueSignal:
+                continue
+        return
+
     if t == "loop":
         cond = stmt["cond"].strip()
+        # 遍历形式：循环 (i in 列表)
+        m_iter = re.match(r"^([\w\u4e00-\u9fff]+)\s+(?:in|在)\s+(.+)$", cond)
+        if m_iter:
+            var = m_iter.group(1)
+            seq = eval_str_value(rt, m_iter.group(2).strip(), ln, local_env)
+            if seq is None and rt.err_cn:
+                return
+            try:
+                items = list(seq)
+            except TypeError:
+                rt.rt_err(ln, f"「{m_iter.group(2).strip()}」不能遍历，要用列表或 range()",
+                          "object is not iterable")
+                return
+            scope = local_env if local_env is not None else rt.env
+            for item in items:
+                scope[var] = item
+                try:
+                    exec_block(rt, stmt["body"], local_env)
+                except BreakSignal:
+                    break
+                except ContinueSignal:
+                    continue
+            return
         # 纯整数 -> 循环次数
         times = None
         if re.fullmatch(r"\d+", cond):
@@ -822,6 +1444,8 @@ def exec_stmt(rt, stmt, local_env):
                     exec_block(rt, stmt["body"], local_env)
                 except BreakSignal:
                     break
+                except ContinueSignal:
+                    continue
             return
         rt.loop_count = 0
         while True:
@@ -838,11 +1462,17 @@ def exec_stmt(rt, stmt, local_env):
                 exec_block(rt, stmt["body"], local_env)
             except BreakSignal:
                 break
+            except ContinueSignal:
+                continue
         return
 
-    # ---------- break ----------
+    # ---------- break / 跳出 ----------
     if t == "break":
         raise BreakSignal()
+
+    # ---------- continue / 跳过 ----------
+    if t == "continue":
+        raise ContinueSignal()
 
     if t == "pass":
         return
@@ -897,7 +1527,9 @@ def run_interpreter(code_text):
         try:
             exec_block(rt, ast, None)
         except BreakSignal:
-            rt.rt_err(0, "break 出现在循环外", "break used outside loop")
+            rt.rt_err(0, "跳出 出现在循环外", "break used outside loop")
+        except ContinueSignal:
+            rt.rt_err(0, "跳过 出现在循环外", "continue used outside loop")
         except ReturnSignal:
             rt.rt_err(0, "返回 出现在函数外", "return used outside function")
 
@@ -935,3 +1567,4 @@ if __name__ == "__main__":
     src = sys.stdin.read() if not sys.stdin.isatty() else ""
     if src.strip():
         print(run_interpreter(src)["output_text"])
+#（注：内容由AI生成）

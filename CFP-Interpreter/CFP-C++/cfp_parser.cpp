@@ -18,19 +18,27 @@ static const char *TYPE_WORDS[] = {"整数", "浮点", "布尔", "字符", "列�
    1. 函数头 / 形参
    ============================================================ */
 
+/* 函数头前面写了 函数/定义/返回类型？这种写法已禁用 */
+static bool bad_func_header(const string &text, string &head) {
+    if (text.empty() || text.back() != ')') return false;
+    size_t lp = text.find('(');
+    if (lp == string::npos || lp == 0) return false;
+    head = cfp_trim(text.substr(0, lp));
+    if (cfp_starts_with(head, "函数") || cfp_starts_with(head, "定义")) return true;
+    for (int k = 0; TYPE_WORDS[k]; k++) {
+        string ty = TYPE_WORDS[k];
+        if (head.size() > ty.size() && cfp_starts_with(head, ty)) {
+            if (cfp_is_ident(cfp_trim(head.substr(ty.size())))) return true;
+        }
+    }
+    return false;
+}
+
 static bool match_func_header(const string &text, string &name, string &param_str) {
     if (text.empty() || text.back() != ')') return false;
     size_t lp = text.find('(');
     if (lp == string::npos || lp == 0) return false;
     name = cfp_trim(text.substr(0, lp));
-    /* 允许前面带返回类型：整数 阶乘(整数 n) */
-    for (int k = 0; TYPE_WORDS[k]; k++) {
-        string ty = TYPE_WORDS[k];
-        if (name.size() > ty.size() && cfp_starts_with(name, ty)) {
-            string rest = cfp_trim(name.substr(ty.size()));
-            if (cfp_is_ident(rest)) { name = rest; break; }
-        }
-    }
     if (!cfp_is_ident(name)) return false;
     param_str = text.substr(lp + 1, text.size() - lp - 2);
     if (param_str.find('(') != string::npos || param_str.find(')') != string::npos) return false;
@@ -38,6 +46,51 @@ static bool match_func_header(const string &text, string &name, string &param_st
 }
 
 /* 匹配 “关键字 ( 内容 )”，允许关键字和左括号之间有空格 */
+/* 拆分 列表下标赋值：a[0][1] -> name=a, idx={"0","1"} */
+static bool split_index_target(const string &left, string &name, vector<string> &idxs) {
+    string t = cfp_trim(left);
+    if (t.empty() || t.back() != ']') return false;
+    size_t lb = t.find('[');
+    if (lb == string::npos || lb == 0) return false;
+    name = cfp_trim(t.substr(0, lb));
+    if (!cfp_is_ident(name)) return false;
+    size_t i = lb;
+    while (i < t.size() && t[i] == '[') {
+        int depth = 0;
+        size_t j = i;
+        while (j < t.size()) {
+            if (t[j] == '[') depth++;
+            else if (t[j] == ']') {
+                depth--;
+                if (depth == 0) break;
+            }
+            j++;
+        }
+        if (j >= t.size()) return false;
+        string inner = cfp_trim(t.substr(i + 1, j - i - 1));
+        if (inner.empty()) return false;
+        idxs.push_back(inner);
+        i = j + 1;
+    }
+    return i == t.size() && !idxs.empty();
+}
+
+/* 判断是不是一条调用语句 f(x) 或 对象.方法(x) */
+static bool match_call_target(const string &text, string &target) {
+    if (text.empty() || text.back() != ')') return false;
+    size_t lp = text.find('(');
+    if (lp == string::npos || lp == 0) return false;
+    string t = cfp_trim(text.substr(0, lp));
+    if (cfp_is_ident(t)) { target = t; return true; }
+    vector<string> parts = cfp_split_top_level(t, '.');
+    if (parts.size() < 2) return false;
+    for (auto &q : parts) {
+        if (!cfp_is_ident(cfp_trim(q))) return false;
+    }
+    target = t;
+    return true;
+}
+
 static bool match_kw_paren(const string &s, const string &kw, string &inner) {
     if (!cfp_starts_with(s, kw)) return false;
     size_t i = kw.size();
@@ -61,16 +114,16 @@ static bool parse_params(const string &param_str, int ln, Runtime &rt,
         string ptype, pname;
         for (int k = 0; TYPE_WORDS[k]; k++) {
             string ty = TYPE_WORDS[k];
-            if (cfp_starts_with(p, ty)) { ptype = ty; break; }
+            if (cfp_starts_with(p, ty)) {
+                string rem = cfp_trim(p.substr(ty.size()));
+                if (!rem.empty() && cfp_is_ident(rem)) ptype = ty;
+                break;
+            }
         }
-        if (ptype.empty()) {
-            rt.err(ln, "形参「" + p + "」缺少类型，必须写成 字符 msg 这种格式（整数/浮点/布尔/字符）",
-                   "parameter '" + p + "' missing type (integer/float/boolean/char)");
-            return false;
-        }
-        pname = cfp_trim(p.substr(ptype.size()));
-        if (pname.empty()) {
-            rt.err(ln, "形参「" + p + "」缺少变量名", "parameter '" + p + "' missing name");
+        pname = ptype.empty() ? p : cfp_trim(p.substr(ptype.size()));
+        if (!cfp_is_ident(pname)) {
+            rt.err(ln, "形参「" + p + "」写得不对，要写变量名，或者 类型 变量名",
+                   "bad parameter '" + p + "'");
             return false;
         }
         out.emplace_back(ptype, pname);
@@ -90,8 +143,9 @@ static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
         return p;
     };
 
-    if (s == "break") return mk(SK::Break);
-    if (s == "pass") return mk(SK::Pass);
+    if (s == "break" || s == "跳出" || s == "退出循环") return mk(SK::Break);
+    if (s == "跳过" || s == "跳过本次" || s == "continue") return mk(SK::Continue);
+    if (s == "pass" || s == "什么都不做") return mk(SK::Pass);
 
     if (cfp_starts_with(s, KW_RET)) {
         auto p = mk(SK::Return);
@@ -191,7 +245,19 @@ static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
             return nullptr;
         }
         if (!cfp_is_ident(left)) {
-            rt.err(ln, "赋值左边「" + left + "」不是合法变量名", "invalid assignment target '" + left + "'");
+            /* 列表下标赋值：a[0] = 1 / a[0] += 1 */
+            string iname;
+            vector<string> idxs;
+            if (split_index_target(left, iname, idxs)) {
+                auto p2 = mk(SK::SetIndex);
+                p2->name = iname;
+                p2->items = idxs;
+                p2->expr = right;
+                p2->op = op;
+                return p2;
+            }
+            rt.err(ln, "赋值左边「" + left + "」不是合法变量名或列表下标",
+                   "invalid assignment target '" + left + "'");
             return nullptr;
         }
         auto p = mk(SK::Assign);
@@ -201,7 +267,15 @@ static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
         return p;
     }
 
-    /* 函数调用语句 */
+    /* 函数调用语句（支持 对象.方法(...)） */
+    {
+        string target;
+        if (match_call_target(s, target)) {
+            auto p2 = mk(SK::Call);
+            p2->expr = s;
+            return p2;
+        }
+    }
     string fname, pstr;
     if (match_func_header(s, fname, pstr)) {
         auto p = mk(SK::Call);
@@ -216,6 +290,8 @@ static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
 /* ============================================================
    3. 语句序列 -> AST
    ============================================================ */
+
+/* 循环 i 从 1 到 10 */
 
 static void parse_body_inner(const vector<TreeNodePtr> &nodes, Runtime &rt, vector<StmtPtr> &ast);
 
@@ -252,6 +328,36 @@ static void parse_body_inner(const vector<TreeNodePtr> &nodes, Runtime &rt, vect
         /* ---------- 代码块 ---------- */
         string hs = nd->header;
         int ln = nd->header.empty() ? nd->ln : nd->header_ln;
+
+        /* 0) 关键字后面忘了括号 */
+        if (!hs.empty() && (hs == "如果" || hs == "循环" || hs == "for" ||
+                            (cfp_starts_with(hs, "如果") && hs.find('(') == string::npos))) {
+            rt.err(ln, "「" + hs + "」后面要写括号，例如 如果(条件) { }",
+                   "'" + hs + "' needs parentheses");
+            i++;
+            continue;
+        }
+
+        /* 0) 不带括号的循环写法：只提示，不支持 */
+        {
+            string t = cfp_trim(hs);
+            bool is_loop_kw = cfp_starts_with(t, "循环") || cfp_starts_with(t, "for");
+            if (is_loop_kw && t.find('(') == string::npos) {
+                size_t sp = t.find_first_of(" \t");
+                if (sp != string::npos) {
+                    string rest = cfp_trim(t.substr(sp));
+                    if (cfp_starts_with(rest, "从") || cfp_starts_with(rest, "在") ||
+                        cfp_starts_with(rest, "in") || !rest.empty()) {
+                        rt.err(ln,
+                               "循环要写成括号形式：循环(10)、循环(条件)、"
+                               "循环(整数 i = 1, i <= 10, i += 1)、循环(i in 列表)",
+                               "loop header must use parentheses");
+                        i++;
+                        continue;
+                    }
+                }
+            }
+        }
 
         /* 1) 如果 / 否则如果 / 否则 */
         string cond;
@@ -300,6 +406,95 @@ static void parse_body_inner(const vector<TreeNodePtr> &nodes, Runtime &rt, vect
                 i++;
                 continue;
             }
+            /* 遍历：循环(i in 列表) / 循环(i 在 列表) */
+            {
+                size_t ip = c.find(" in ");
+                if (ip == string::npos) {
+                    size_t q = c.find(" 在 ");
+                    if (q != string::npos) ip = q;
+                }
+                if (ip != string::npos) {
+                    string var = cfp_trim(c.substr(0, ip));
+                    string it = cfp_trim(c.substr(ip + 4));
+                    if (cfp_is_ident(var) && !it.empty()) {
+                        auto p = make_shared<Stmt>();
+                        p->kind = SK::LoopIter;
+                        p->ln = ln;
+                        p->name = var;
+                        p->expr = it;
+                        parse_body_inner(nd->body, rt, p->body);
+                        ast.push_back(p);
+                        i++;
+                        continue;
+                    }
+                }
+            }
+
+            /* 三段 for：循环(整数 i = 1, i <= 10, i += 1) */
+            {
+                vector<string> parts = cfp_split_top_level(c, ',');
+                if (parts.size() == 3) {
+                    string a = cfp_trim(parts[0]);
+                    string b = cfp_trim(parts[1]);
+                    string d = cfp_trim(parts[2]);
+                    size_t eq = a.find('=');
+                    if (eq == string::npos || b.empty() || d.empty()) {
+                        rt.err(ln, "循环(初值, 条件, 更新) 三段都要写，例如 循环(整数 i = 1, i <= 10, i += 1)",
+                               "for-loop needs three parts");
+                        i++;
+                        continue;
+                    }
+                    string lhs = cfp_trim(a.substr(0, eq));
+                    string rhs = cfp_trim(a.substr(eq + 1));
+                    string ty;
+                    for (int k = 0; TYPE_WORDS[k]; k++) {
+                        string t0 = TYPE_WORDS[k];
+                        if (cfp_starts_with(lhs, t0) && cfp_is_ident(cfp_trim(lhs.substr(t0.size())))) {
+                            ty = t0;
+                            lhs = cfp_trim(lhs.substr(t0.size()));
+                            break;
+                        }
+                    }
+                    if (!cfp_is_ident(lhs) || rhs.empty()) {
+                        rt.err(ln, "循环的第一段要写成 变量 = 初值，例如 整数 i = 1",
+                               "bad for-loop initializer");
+                        i++;
+                        continue;
+                    }
+                    auto p = make_shared<Stmt>();
+                    p->kind = SK::LoopCFor;
+                    p->ln = ln;
+                    p->name = lhs;
+                    p->type_name = ty;
+                    p->init_expr = rhs;
+                    p->cond = b;
+                    string uop;
+                    for (const string &o : {string("+="), string("-="), string("*="), string("/=")}) {
+                        size_t q = d.find(o);
+                        if (q != string::npos && q > 0) { uop = string(1, o[0]); break; }
+                    }
+                    if (uop.empty()) {
+                        size_t q = d.find('=');
+                        if (q == string::npos) {
+                            rt.err(ln, "循环的第三段要写成 变量 += 1 或 变量 = 变量 + 1",
+                                   "bad for-loop update");
+                            i++;
+                            continue;
+                        }
+                        uop = "=";
+                        p->upd_expr = cfp_trim(d.substr(q + 1));
+                    } else {
+                        size_t q = d.find(uop + "=");
+                        p->upd_expr = cfp_trim(d.substr(q + 2));
+                    }
+                    p->upd_op = uop;
+                    parse_body_inner(nd->body, rt, p->body);
+                    ast.push_back(p);
+                    i++;
+                    continue;
+                }
+            }
+
             auto p = make_shared<Stmt>();
             p->kind = SK::Loop;
             p->ln = ln;
@@ -310,7 +505,17 @@ static void parse_body_inner(const vector<TreeNodePtr> &nodes, Runtime &rt, vect
             continue;
         }
 
-        /* 3) 函数定义 */
+        /* 3) 函数定义（不许写前缀） */
+        {
+            string head;
+            if (!hs.empty() && bad_func_header(hs, head)) {
+                rt.err(ln,
+                       "函数定义别写「" + head + "」这种前缀，直接写 名字(参数) { }，例如 加(a, b) { 返回 a + b }",
+                       "no prefix before function name");
+                i++;
+                continue;
+            }
+        }
         string fname, pstr;
         if (!hs.empty() && match_func_header(hs, fname, pstr)) {
             vector<pair<string, string>> params;
