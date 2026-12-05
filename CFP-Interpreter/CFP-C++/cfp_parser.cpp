@@ -143,23 +143,46 @@ static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
         return p;
     };
 
-    if (s == "break" || s == "跳出" || s == "退出循环") return mk(SK::Break);
-    if (s == "跳过" || s == "跳过本次" || s == "continue") return mk(SK::Continue);
-    if (s == "pass" || s == "什么都不做") return mk(SK::Pass);
+    if (s == "break" || s == "跳出" || s == "退出循环" || s == "stop") return mk(SK::Break);
+    if (s == "continue" || s == "跳过本次" || s == "继续" || s == "next") return mk(SK::Continue);
+    if (s == "pass" || s == "跳过" || s == "什么都不做" || s == "skip") return mk(SK::Pass);
 
     if (cfp_starts_with(s, KW_RET)) {
+        string v = cfp_trim(s.substr(KW_RET.size()));
+        if (v.empty()) {
+            rt.err(ln, "返回 后面必须写要返回的值；函数没有返回值就把 返回 整个省掉",
+                   "return needs a value; omit it entirely if nothing is returned");
+            return nullptr;
+        }
         auto p = mk(SK::Return);
-        p->expr = cfp_trim(s.substr(KW_RET.size()));
+        p->expr = v;
+        return p;
+    }
+    if (s == "ret" || cfp_starts_with(s, "ret ") || cfp_starts_with(s, "ret(")) {
+        string v = cfp_trim(s.substr(3));
+        if (v.empty()) {
+            rt.err(ln, "返回 后面必须写要返回的值；函数没有返回值就把 返回 整个省掉",
+                   "return needs a value; omit it entirely if nothing is returned");
+            return nullptr;
+        }
+        auto p = mk(SK::Return);
+        p->expr = v;
         return p;
     }
     if (cfp_starts_with(s, "return")) {
+        string v = cfp_trim(s.substr(6));
+        if (v.empty()) {
+            rt.err(ln, "返回 后面必须写要返回的值；函数没有返回值就把 返回 整个省掉",
+                   "return needs a value; omit it entirely if nothing is returned");
+            return nullptr;
+        }
         auto p = mk(SK::Return);
-        p->expr = cfp_trim(s.substr(6));
+        p->expr = v;
         return p;
     }
 
     /* 打印 / print */
-    for (const string &kw : {KW_PRINT, string("print")}) {
+    for (const string &kw : {KW_PRINT, string("say"), string("print")}) {
         string inner;
         if (match_kw_paren(s, kw, inner)) {
             vector<string> items;

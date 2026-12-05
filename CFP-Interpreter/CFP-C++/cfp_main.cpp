@@ -85,7 +85,7 @@ string CfpValue::type_cn() const {
 }
 
 string CfpValue::to_text() const {
-    if (is_nil()) return "None";
+    if (is_nil()) return "空";
     if (is_bool()) return as_bool() ? "真" : "假";
     if (is_float()) {
         double d = as_float();
@@ -332,20 +332,22 @@ static string width_pass(const string &raw) {
 }
 
 /* 第二遍：@@ 注释、! && || 逻辑符 */
-static string logic_pass(const string &in, bool &in_block) {
+static string logic_pass(const string &in, bool &in_block, bool &in_long) {
+    (void)in_block;   // @@ 按行处理，不跨行；@@@ 长注释靠 in_long 跨行
     string out;
     size_t i = 0;
     int qmode = 0;
 
+    /* 上一行打开了 @@@ 长注释，这行继续吃到 @@@ */
+    if (in_long) {
+        size_t close = in.find("@@@");
+        if (close == string::npos) return "";
+        in_long = false;
+        i = close + 3;
+    }
+
     while (i < in.size()) {
         char c = in[i];
-
-        /* 块注释优先：注释里出现的引号不参与字符串判断 */
-        if (in_block) {
-            if (c == '@' && i + 1 < in.size() && in[i + 1] == '@') { in_block = false; qmode = 0; i += 2; continue; }
-            i++;
-            continue;
-        }
 
         if (qmode) {
             out.push_back(c);
@@ -356,17 +358,25 @@ static string logic_pass(const string &in, bool &in_block) {
         if (c == '"') { qmode = 1; out.push_back(c); i++; continue; }
         if (c == '\'') { qmode = 3; out.push_back(c); i++; continue; }
 
-        if (c == '@') {
-            if (i + 1 < in.size() && in[i + 1] == '@') {
-                string sofar = cfp_trim(out);
-                bool has_more_at = in.find('@', i + 2) != string::npos;
-                if (sofar.empty() || has_more_at) { in_block = true; i += 2; continue; }
-                break;  // 行尾注释：丢弃本行剩余
+        /* @@@...@@@ 长注释（可跨行）；@@内容@@ 块注释（本行闭合）；只有开头 @@ 是行注释 */
+        if (c == '@' && i + 2 < in.size() && in[i + 1] == '@' && in[i + 2] == '@') {
+            size_t close = in.find("@@@", i + 3);
+            if (close != string::npos) {
+                i = close + 3;
+                continue;
             }
-            out.push_back('@');
-            i++;
-            continue;
+            in_long = true;
+            break;
         }
+        if (c == '@' && i + 1 < in.size() && in[i + 1] == '@') {
+            size_t close = in.find("@@", i + 2);
+            if (close != string::npos) {
+                i = close + 2;
+                continue;
+            }
+            break;
+        }
+        if (c == '@') { out.push_back('@'); i++; continue; }
 
         if (c == '!') {
             if (i + 1 < in.size() && in[i + 1] == '=') { out += "!="; i += 2; continue; }
@@ -396,6 +406,7 @@ static string logic_pass(const string &in, bool &in_block) {
 vector<pair<string, int>> cfp_preprocess(const string &code) {
     vector<pair<string, int>> res;
     bool in_block = false;
+    bool in_long = false;
 
     string text = code;
     // 去 BOM
@@ -409,7 +420,7 @@ vector<pair<string, int>> cfp_preprocess(const string &code) {
         ln++;
         if (!raw.empty() && raw.back() == '\r') raw.pop_back();
         string half = width_pass(raw);
-        string fin = logic_pass(half, in_block);
+        string fin = logic_pass(half, in_block, in_long);
         res.emplace_back(cfp_trim(fin), ln);
     }
     return res;
@@ -707,17 +718,20 @@ static bool ident_byte(unsigned char c) {
 }
 
 static const char *BUILTINS[] = {
-    "len", "str", "int", "float", "abs", "min", "max",
-    "round", "range", "list", "sum", "ord", "chr", "sorted", "reversed", nullptr
+    "len", "text", "int", "real", "abs", "min", "max",
+    "rnd", "rng", "list", "sum", "ord", "chr", "sort", "rev", "BOOL", "char",
+    /* 兼容旧英文名 */
+    "str", "float", "round", "range", "sorted", "reversed", "bool", nullptr
 };
 
 static bool is_builtin_name(const string &n) {
     for (int i = 0; BUILTINS[i]; i++)
         if (n == BUILTINS[i]) return true;
     /* 中文别名 */
-    static const char *ALIASES[] = {"长度", "转文本", "转字符", "转整数", "转浮点",
+    static const char *ALIASES[] = {"长度", "文本", "整数", "浮点", "布尔", "字符",
                                     "绝对值", "最大值", "最小值", "求和", "范围",
-                                    "取整", "转列表", "排序", "反转",
+                                    "取整", "转列表", "排序", "反转", "转编码", "转字符",
+                                    "转文本", "转整数", "转浮点", "转布尔",
                                     "添加", "插入", "删除", "弹出", "倒序", "正序", nullptr};
     for (int i = 0; ALIASES[i]; i++)
         if (n == ALIASES[i]) return true;
@@ -1192,6 +1206,9 @@ private:
         if (name == "真") return CfpValue::Bool(true);
         if (name == "假") return CfpValue::Bool(false);
         if (name == "空") return CfpValue::Nil();
+        if (name == "yes") return CfpValue::Bool(true);
+        if (name == "no") return CfpValue::Bool(false);
+        if (name == "nil") return CfpValue::Nil();
         if (name == "True") return CfpValue::Bool(true);
         if (name == "False") return CfpValue::Bool(false);
         if (name == "None") return CfpValue::Nil();
@@ -1287,9 +1304,18 @@ private:
 
 static string cfp_alias_builtin(const string &n) {
     if (n == "长度") return "len";
-    if (n == "转文本" || n == "转字符") return "str";
-    if (n == "转整数") return "int";
-    if (n == "转浮点") return "float";
+    if (n == "文本" || n == "转文本") return "str";
+    if (n == "整数" || n == "转整数") return "int";
+    if (n == "浮点" || n == "转浮点" || n == "real") return "float";
+    if (n == "布尔" || n == "转布尔" || n == "BOOL") return "bool";
+    if (n == "字符" || n == "char") return "char";
+    if (n == "转编码") return "ord";
+    if (n == "转字符") return "chr";
+    if (n == "text") return "str";
+    if (n == "rnd") return "round";
+    if (n == "rng") return "range";
+    if (n == "sort") return "sorted";
+    if (n == "rev") return "reversed";
     if (n == "绝对值") return "abs";
     if (n == "最大值") return "max";
     if (n == "最小值") return "min";
@@ -1510,7 +1536,7 @@ CfpValue ExprParser::call_method(CfpValue base, const string &m, vector<CfpValue
         return CfpValue::Int(c);
     }
 
-    if (m == "index" || m == "索引") {
+    if (m == "index" || m == "索引" || m == "查找位置" || m == "查找") {
         if (!need(1)) return CfpValue::Nil();
         for (size_t i = 0; i < L->items.size(); i++)
             if (cfp_val_eq(L->items[i], args[0])) return CfpValue::Int((long long)i);
@@ -1771,6 +1797,13 @@ CfpValue ExprParser::call_builtin(const string &raw_name, vector<CfpValue> &args
         }
         return best;
     }
+    if (name == "bool") {
+        if (args.size() != 1) {
+            rt.rt_err(ln, "bool 需要 1 个参数", "bool expects 1 arg");
+            return CfpValue::Nil();
+        }
+        return CfpValue::Bool(args[0].truthy());
+    }
     if (name == "round") {
         if (args.size() != 1 && args.size() != 2) {
             rt.rt_err(ln, "round 需要 1 或 2 个参数", "round expects 1 or 2 args");
@@ -1860,6 +1893,25 @@ CfpValue ExprParser::call_builtin(const string &raw_name, vector<CfpValue> &args
         size_t pos = 0;
         int cp = u8_dec(args[0].as_str(), pos);
         return CfpValue::Int(cp);
+    }
+    if (name == "char") {
+        if (!need(1)) return CfpValue::Nil();
+        const CfpValue &v = args[0];
+        if (v.is_int()) {
+            string out;
+            u8_app(out, (int)v.as_int());
+            return CfpValue::Str(out);
+        }
+        if (v.is_str()) {
+            const string &str = v.as_str();
+            size_t pos = 0;
+            int cp = str.empty() ? 0 : u8_dec(str, pos);
+            if (str.empty()) return CfpValue::Str("");
+            string out;
+            u8_app(out, cp);
+            return CfpValue::Str(out);
+        }
+        return CfpValue::Str(v.to_text());
     }
     if (name == "chr") {
         if (!need(1)) return CfpValue::Nil();
@@ -2251,6 +2303,9 @@ void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
             }
         }
         CfpVarEnv &scope = local ? *local : rt.env;
+        if (local == nullptr &&
+            std::find(rt.env_order.begin(), rt.env_order.end(), st->name) == rt.env_order.end())
+            rt.env_order.push_back(st->name);
         for (auto &item : items) {
             scope[st->name] = item;
             try { cfp_exec_block(rt, st->body, local); }
@@ -2299,6 +2354,9 @@ void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
                         }
                     }
                     CfpVarEnv &scope = local ? *local : rt.env;
+                    if (local == nullptr &&
+                        std::find(rt.env_order.begin(), rt.env_order.end(), vname) == rt.env_order.end())
+                        rt.env_order.push_back(vname);
                     for (auto &item : items) {
                         scope[vname] = item;
                         try { cfp_exec_block(rt, st->body, local); }
@@ -2424,7 +2482,6 @@ int main(int argc, char **argv) {
     RunResult r = cfp_run(code);
 
     for (auto &d : r.draw_cmds) cout << d.text << "\n";
-    if (!r.draw_cmds.empty() && !r.output_text.empty()) cout << "\n";
     cout << r.output_text << "\n";
     return 0;
 }

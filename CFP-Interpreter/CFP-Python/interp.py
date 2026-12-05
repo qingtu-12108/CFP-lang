@@ -96,21 +96,41 @@ def _cfp_reverser(lst):
     return lst
 
 
+def _cfp_to_char(v):
+    """字符(x)：整数→对应字符，字符串→第一个字符，其它→转文本"""
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, int):
+        return chr(v)
+    if isinstance(v, str):
+        return v[:1] if v else ""
+    return str(v)
+
+
 SAFE_BUILTINS = {
     # 英文
-    "len": len, "str": str, "int": int, "float": float,
-    "abs": abs, "min": min, "max": max, "round": round,
-    "range": lambda *a: list(range(*a)), "list": list, "sum": sum, "ord": ord, "chr": chr,
+    "len": len, "text": str, "int": int, "real": float,
+    "abs": abs, "min": min, "max": max, "rnd": round,
+    "rng": lambda *a: list(range(*a)), "list": list, "sum": sum,
+    "ord": ord, "chr": chr,
+    "sort": _cfp_sorted, "rev": _cfp_reversed,
+    "BOOL": bool, "char": _cfp_to_char,
+    # 兼容旧英文名（超过四个字母，不建议再用）
+    "str": str, "float": float, "round": round,
+    "range": lambda *a: list(range(*a)),
     "sorted": _cfp_sorted, "reversed": _cfp_reversed,
     "enumerate": _cfp_enumerate, "zip": _cfp_zip, "bool": bool,
     # 英文函数形式（对列表做操作）
     "append": _cfp_appender, "insert": _cfp_inserter, "remove": _cfp_remover,
     "pop": _cfp_popper, "sort": _cfp_sorter, "reverse": _cfp_reverser,
     # 中文别名（教学友好）
-    "长度": len, "转文本": str, "转字符": str, "转整数": int, "转浮点": float,
+    "长度": len, "文本": str, "整数": int, "浮点": float, "字符": _cfp_to_char,
     "绝对值": abs, "最大值": max, "最小值": min, "求和": sum,
     "范围": lambda *a: list(range(*a)),
-    "排序": _cfp_sorted, "反转": _cfp_reversed, "取整": round,
+    "排序": _cfp_sorted, "反转": _cfp_reversed, "取整": round, "布尔": bool,
+    "转编码": ord, "转字符": chr,
+    # 兼容旧中文名（不建议再用）
+    "转文本": str, "转整数": int, "转浮点": float, "转布尔": bool,
     "添加": _cfp_append, "删除": _cfp_remove, "插入": _cfp_insert,
     "弹出": _cfp_pop, "倒序": _cfp_reverse, "正序": _cfp_sort,
 }
@@ -184,6 +204,15 @@ def strip_comment_and_normalize(text, state):
       - ! && || -> not and or
     state: {"in_block": bool}
     """
+    # 上一行开了 @@@ 长注释，本行继续吃，直到遇到 @@@
+    if state.get("in_long"):
+        close = text.find("@@@")
+        if close == -1:
+            return ""
+        state["in_long"] = False
+        text = text[close + 3:]
+        state = dict(state)
+
     out = []
     i = 0
     n = len(text)
@@ -228,22 +257,26 @@ def strip_comment_and_normalize(text, state):
             continue
 
         # ---------- 注释 ----------
-        if is_at(ch):
-            paired = (i + 1 < n and is_at(text[i + 1]))
-            if paired:
-                code_so_far = "".join(out).strip()
-                has_more_at = any(is_at(c) for c in text[i + 2:])
-                if code_so_far == "" or has_more_at:
-                    # 行首，或本行后面还有 @ -> 跨行块注释
-                    state["in_block"] = True
-                    i += 2
-                    continue
-                else:
-                    break  # 行尾注释
-            else:
-                out.append("@")  # 单个 @ 是普通字符（邮箱）
-                i += 1
+        # @@@...@@@ = 长注释（可以跨行，一直吃到下一个 @@@）
+        # @@内容@@   = 块注释（本行内闭合，可切断关键字）
+        # 只有开头 @@  = 行注释（吃掉本行剩下的内容）
+        if text.startswith("@@@", i):
+            close = text.find("@@@", i + 3)
+            if close != -1:
+                i = close + 3
                 continue
+            state["in_long"] = True
+            break
+        if is_at(ch) and i + 1 < n and is_at(text[i + 1]):
+            close = text.find("@@", i + 2)
+            if close != -1:
+                i = close + 2
+                continue
+            break
+        if is_at(ch):
+            out.append("@")  # 单个 @ 是普通字符（邮箱）
+            i += 1
+            continue
 
         # ---------- 全角转半角 / 逻辑符 ----------
         if ch in ("!", "！"):
@@ -289,7 +322,7 @@ def strip_comment_and_normalize(text, state):
 
 def preprocess(code_text):
     """把源码文本 -> [(规范化后的行, 行号)]"""
-    state = {"in_block": False}
+    state = {"in_block": False, "in_long": False}
     result = []
     for idx, raw in enumerate(code_text.splitlines()):
         s = strip_comment_and_normalize(raw, state)
@@ -708,23 +741,38 @@ def parse_index_chain(text):
 def parse_statement(s, ln, rt):
     """解析单条语句"""
     # 控制（中英双写）
-    if s in ("break", "跳出", "退出循环"):
+    if s in ("break", "跳出", "退出循环", "stop"):
         return {"t": "break", "ln": ln}
-    if s in ("跳过", "跳过本次", "continue"):
+    if s in ("continue", "继续", "跳过本次", "next"):
         return {"t": "continue", "ln": ln}
-    if s in ("pass", "什么都不做"):
+    if s in ("pass", "跳过", "什么都不做", "skip"):
         return {"t": "pass", "ln": ln}
 
     # 返回 / return
     if s.startswith("返回"):
         expr = s[len("返回"):].strip()
-        return {"t": "return", "ln": ln, "expr": expr or None}
+        if not expr:
+            rt.err(ln, "返回 后面必须写要返回的值；函数没有返回值就把 返回 整个省掉",
+                    "return needs a value; omit it entirely if nothing is returned")
+            return None
+        return {"t": "return", "ln": ln, "expr": expr}
     if s.startswith("return"):
         rest = s[len("return"):].strip()
-        return {"t": "return", "ln": ln, "expr": rest or None}
+        if not rest:
+            rt.err(ln, "返回 后面必须写要返回的值；函数没有返回值就把 返回 整个省掉",
+                    "return needs a value; omit it entirely if nothing is returned")
+            return None
+        return {"t": "return", "ln": ln, "expr": rest}
+    if s == "ret" or s.startswith("ret ") or s.startswith("ret("):
+        rest = s[3:].strip()
+        if not rest:
+            rt.err(ln, "返回 后面必须写要返回的值；函数没有返回值就把 返回 整个省掉",
+                    "return needs a value; omit it entirely if nothing is returned")
+            return None
+        return {"t": "return", "ln": ln, "expr": rest}
 
     # 打印 / print
-    for kw in ("打印", "print"):
+    for kw in ("打印", "say", "print"):
         if s.startswith(kw + "("):
             rp = s.rfind(")")
             if rp < 0:
@@ -863,6 +911,12 @@ def make_namespace(rt, local_env, ln=0):
     ns["真"] = True
     ns["假"] = False
     ns["空"] = None
+    ns["yes"] = True
+    ns["no"] = False
+    ns["nil"] = None
+    ns["True"] = True
+    ns["False"] = False
+    ns["None"] = None
     ns["__builtins__"] = SAFE_BUILTINS
     for fname in rt.funcs:
         if IDENT_RE.match(fname):
@@ -879,7 +933,7 @@ METHOD_ALIAS = {
     "添加": "append", "追加": "append", "插入": "insert", "删除": "remove",
     "弹出": "pop", "正序": "sort", "排序": "sort", "倒序": "reverse", "反转": "reverse",
     "清空": "clear", "复制": "copy", "扩展": "extend", "计数": "count",
-    "查找位置": "index", "位置": "index",
+    "查找位置": "index", "位置": "index", "查找": "find",
     # 字符
     "去空格": "strip", "大写": "upper", "小写": "lower", "替换": "replace",
     "切分": "split", "分割": "split", "连接": "join", "查找": "find",
@@ -1088,6 +1142,13 @@ def eval_expr(rt, expr, ln, local_env):
     except AttributeError as e:
         m = re.search(r"attribute '(.+?)'", str(e))
         name = m.group(1) if m else str(e)
+        if name == "find":
+            # 列表没有 find：查找 在列表上按 查找位置(index) 处理
+            try:
+                return eval(expr.replace(".find(", ".index("),
+                            make_namespace(rt, local_env, ln))
+            except Exception:
+                pass
         if name in ("append", "insert", "remove", "sort", "reverse", "pop", "clear",
                     "copy", "extend", "count", "index"):
             rt.rt_err(ln, f"这里不能这样调用 {name}，请检查是不是对不是列表的值用了列表方法",
@@ -1125,6 +1186,8 @@ def eval_str_value(rt, expr, ln, local_env):
 
 
 def to_text(v):
+    if v is None:
+        return "空"
     if isinstance(v, bool):
         return "真" if v else "假"
     if isinstance(v, float) and v.is_integer() and abs(v) < 1e16:
@@ -1335,9 +1398,10 @@ def exec_stmt(rt, stmt, local_env):
     # ---------- 循环 ----------
     # ---------- 三段 for：循环(整数 i = 1, i <= 10, i += 1) ----------
     if t == "loop_cfor":
+        err0 = len(rt.err_cn)   # 只关心本次循环新产生的错误
         if stmt["init"] is not None:
             exec_stmt(rt, stmt["init"], local_env)
-            if rt.err_cn:
+            if len(rt.err_cn) > err0:
                 return
         guard = 0
         while True:
@@ -1354,7 +1418,7 @@ def exec_stmt(rt, stmt, local_env):
                 pass
             if stmt["update"] is not None:
                 exec_stmt(rt, stmt["update"], local_env)
-                if rt.err_cn:
+                if len(rt.err_cn) > err0:
                     return
             guard += 1
             if guard > MAX_LOOP:
@@ -1554,7 +1618,15 @@ def run_interpreter(code_text):
         buf.extend(rt.err_en)
     if not rt.err_cn:
         buf.append("✅ 运行成功，无报错")
-    buf.append(f"\n【全部变量】{rt.env}")
+    def _fmt(v):
+        if isinstance(v, bool):
+            return "真" if v else "假"
+        if isinstance(v, list):
+            return "[" + ", ".join(_fmt(x) for x in v) + "]"
+        return repr(v)
+
+    buf.append("\n【全部变量】{" +
+               ", ".join(f"'{k}': {_fmt(v)}" for k, v in rt.env.items()) + "}")
 
     return {
         "output_text": "\n".join(buf),
