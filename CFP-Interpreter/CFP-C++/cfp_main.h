@@ -72,6 +72,12 @@ struct BreakSignal {};
 
 struct ContinueSignal {};
 
+/* go(行号) / 跳转(行号) */
+struct GoSignal {
+    long long target = 0;
+    int ln = 0;
+};
+
 struct ReturnSignal {
     CfpValue val;
 };
@@ -82,8 +88,8 @@ struct ReturnSignal {
 
 struct DrawCmd {
     string text;
-    int x = 20;
-    int y = 24;
+    int x = 0;
+    int y = 0;
     int size = 24;
     string color = "#000000";
 };
@@ -93,7 +99,7 @@ struct DrawCmd {
    ============================================================ */
 
 enum class SK {
-    Decl, Assign, SetIndex, Print, If, Loop, LoopCount, LoopIter, LoopCFor, Break, Continue, Pass, Return, FuncDef, Call, Free, Group
+    Decl, Assign, SetIndex, Print, If, Loop, LoopCount, LoopIter, LoopCFor, Break, Continue, Pass, Return, FuncDef, Call, Free, Go, Group
 };
 
 struct Stmt;
@@ -145,7 +151,7 @@ struct Runtime {
     vector<string> err_en;
 
     vector<DrawCmd> draw_cmds;
-    int print_y = 24;
+    int print_y = 0;
 
     int depth = 0;
     long long loop_count = 0;
@@ -202,6 +208,7 @@ vector<StmtPtr> cfp_parse_body(const vector<TreeNodePtr> &nodes, Runtime &rt);
 
 CfpValue cfp_eval(Runtime &rt, const string &expr, int ln, CfpVarEnv *local, bool *ok = nullptr);
 void cfp_exec_block(Runtime &rt, const vector<StmtPtr> &ast, CfpVarEnv *local);
+void cfp_exec_toplevel(Runtime &rt, const vector<StmtPtr> &ast, int total_lines);
 void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local);
 CfpValue cfp_call_function(Runtime &rt, const string &name, vector<CfpValue> args, int ln, CfpVarEnv *caller);
 pair<CfpValue, bool> cfp_cast(Runtime &rt, int ln, const string &tname, const CfpValue &v, const string &where);
@@ -215,9 +222,18 @@ void cfp_register_functions(Runtime &rt, const vector<StmtPtr> &ast);
 struct RunResult {
     string output_text;
     vector<DrawCmd> draw_cmds;
+    vector<string> err_cn;
+    vector<string> err_en;
+    bool ok() const { return err_cn.empty(); }
 };
 
 RunResult cfp_run(const string &code_text);
 
+/* ============================================================
+   11. 画布输出接口（JSON）
+   ============================================================ */
+
+string cfp_json_escape(const string &s);
+string cfp_result_json(const RunResult &r, int width, int line_height);
+
 #endif
-//（注：内容由AI生成）
