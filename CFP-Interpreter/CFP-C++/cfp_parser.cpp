@@ -340,6 +340,21 @@ static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
         return p;
     }
 
+    /* go(行号) / 跳转(行号) */
+    for (const string &kw : {string("go"), string("跳转")}) {
+        if (cfp_starts_with(s, kw + "(") && s.back() == ')') {
+            string inner = cfp_trim(s.substr(kw.size() + 1, s.size() - kw.size() - 2));
+            if (inner.empty()) {
+                rt.err(ln, kw + " 里面要写行号，例如 " + kw + "(10)",
+                       "'" + kw + "' needs a line number");
+                return nullptr;
+            }
+            auto p = mk(SK::Go);
+            p->expr = inner;
+            return p;
+        }
+    }
+
     /* 函数调用语句（支持 对象.方法(...)） */
     {
         string target;
@@ -744,8 +759,10 @@ RunResult cfp_run(const string &code_text) {
     if (rt.err_cn.empty()) cfp_check_infinite_recursion(ast, rt);
 
     if (rt.err_cn.empty()) {
+        int total_lines = 1;
+        for (char c : code_text) if (c == '\n') total_lines++;
         try {
-            cfp_exec_block(rt, ast, nullptr);
+            cfp_exec_toplevel(rt, ast, total_lines);
         } catch (BreakSignal &) {
             rt.rt_err(0, "break 出现在循环外", "break used outside loop");
         } catch (ReturnSignal &) {
@@ -792,6 +809,7 @@ RunResult cfp_run(const string &code_text) {
     RunResult r;
     r.output_text = out;
     r.draw_cmds = rt.draw_cmds;
+    r.err_cn = rt.err_cn;
+    r.err_en = rt.err_en;
     return r;
 }
-//（注：内容由AI生成）

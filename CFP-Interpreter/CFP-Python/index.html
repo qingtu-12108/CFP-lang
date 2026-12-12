@@ -1,196 +1,511 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-    <meta charset="UTF-8">
-    <title>CFP脚本运行器</title>
-    <style>
-        *{box-sizing: border-box;margin:0;padding:0;font-family:system-ui}
-        body{padding:12px;background:#ececec;}
-        .container{max-width:1200px;margin:0 auto;}
-        h1{margin-bottom:10px;font-size:19px;}
-        /* 编辑器区域 */
-        .editor-wrap{display:flex;border:1px solid #bbb;background:#fff;}
-        .editor-wrap.drag-hint{
-            border:2px dashed #2563eb;
-            background:#e8f0fe;
-        }
-        .line-numbers{
-            padding:10px 4px;
-            background:#eeeeee;
-            text-align:right;
-            color:#555;
-            font-family:monospace;
-            font-size:14px;
-            line-height:1.5;
-            min-width:45px;
-            user-select:none;
-        }
-        #code{
-            flex:1;
-            border:none;
-            outline:none;
-            padding:10px;
-            font-family:monospace;
-            font-size:14px;
-            line-height:1.5;
-            min-height:220px;
-            resize:vertical;
-        }
-        .bar{margin:8px 0 12px 0;display:flex;gap:8px;align-items:center;}
-        button{
-            padding:8px 20px;
-            font-size:15px;
-            cursor:pointer;
-            background:#2563eb;
-            color:#fff;
-            border:none;
-            border-radius:4px;
-        }
-        button:hover{background:#1d4ed8;}
-        .tip{font-size:13px;color:#444;}
-        /* Canvas画布 */
-        #canvasBox{
-            border:1px solid #aaa;
-            background:#ffffff;
-            margin-bottom:10px;
-        }
-        #screen{
-            display:block;
-            width:1180px;
-            height:450px;
-            background:#ffffff;
-        }
-        /* 日志输出框：错误、运行日志 */
-        #output{
-            background:#111827;
-            color:#22c55e;
-            padding:10px;
-            min-height:120px;
-            max-height:160px;
-            overflow:auto;
-            white-space:pre-wrap;
-            font-family:monospace;
-            border-radius:4px;
-        }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CFP 画布 · v1.1.0</title>
+<style>
+  :root{
+    --bg:#11131a; --panel:#191c25; --line:#272b36; --ink:#e8eaf0; --dim:#8b93a7;
+    --accent:#4f8cff; --ok:#38c172; --err:#ff5c5c; --paper:#ffffff;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    background:var(--bg); color:var(--ink);
+    font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    display:flex; flex-direction:column; overflow:hidden;
+  }
+  header{
+    display:flex; align-items:center; gap:10px; padding:9px 16px;
+    border-bottom:1px solid var(--line); background:var(--panel); flex:0 0 auto;
+  }
+  header h1{font-size:15px; margin:0; font-weight:600; letter-spacing:.5px}
+  .tag{
+    font-size:11px; color:var(--dim); border:1px solid var(--line);
+    padding:1px 8px; border-radius:99px; white-space:nowrap;
+  }
+  .tag.file{color:#9fb8ff; border-color:#33406b; max-width:220px; overflow:hidden; text-overflow:ellipsis}
+  .seg{display:flex; margin-left:auto; border:1px solid var(--line); border-radius:9px; overflow:hidden}
+  .seg button{border:0; border-radius:0; background:transparent; padding:5px 14px; color:var(--dim); font-size:12px}
+  .seg button:hover{color:#fff; border:0}
+  .seg button.on{background:#2a3550; color:#fff; font-weight:600}
+  main{flex:1; display:flex; min-height:0}
+  aside{
+    width:400px; min-width:340px; display:flex; flex-direction:column;
+    border-right:1px solid var(--line); background:var(--panel); min-height:0;
+  }
+  .row{display:flex; gap:8px; align-items:center; padding:10px 12px; flex-wrap:wrap}
+  .row.slim{padding:6px 12px}
+  .editor{
+    flex:1; min-height:0; display:flex; margin:0 12px;
+    background:#0d0f15; border:1px solid var(--line); border-radius:10px; overflow:hidden;
+  }
+  .editor.dragover{border-color:var(--accent); box-shadow:0 0 0 3px rgba(79,140,255,.15)}
+  #gutter{
+    padding:12px 8px 12px 10px; text-align:right; color:#4b5468;
+    font:13px/22px ui-monospace,Menlo,Consolas,monospace;
+    background:#0a0c11; border-right:1px solid var(--line);
+    user-select:none; overflow:hidden; white-space:pre; min-width:42px;
+  }
+  #code{
+    flex:1; margin:0; padding:12px; border:0; outline:none; resize:none;
+    background:transparent; color:#dfe3ee;
+    font:13px/22px ui-monospace,Menlo,Consolas,"Courier New",monospace;
+    tab-size:4; white-space:pre; overflow:auto;
+  }
+  button{
+    cursor:pointer; border:1px solid var(--line); background:#20242f; color:var(--ink);
+    padding:6px 12px; border-radius:8px; font-size:13px; transition:.15s;
+  }
+  button:hover{border-color:var(--accent); color:#fff}
+  button.primary{background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600}
+  button.primary:hover{filter:brightness(1.1)}
+  input[type=text]{
+    background:#0d0f15; color:var(--ink); border:1px solid var(--line);
+    border-radius:8px; padding:5px 9px; font-size:12px; outline:none;
+  }
+  input[type=text]:focus{border-color:var(--accent)}
+  input[type=range]{accent-color:var(--accent); width:120px}
+  .status{font-size:12px; color:var(--dim); padding:2px 12px 6px}
+  .status.ok{color:var(--ok)} .status.err{color:var(--err)}
+  .panel-out{
+    margin:0 12px; padding:10px 12px; border:1px solid var(--line); border-radius:10px;
+    background:#0d0f15; font:12px/1.7 ui-monospace,Menlo,Consolas,monospace;
+    color:#a9b1c4; max-height:150px; overflow:auto; white-space:pre-wrap; flex:0 0 auto;
+  }
+  .hint{font-size:12px; color:var(--dim); padding:8px 12px; line-height:1.75}
+  .hint code{color:#9fb8ff}
+  .hint b{color:#c9d2e6; font-weight:600}
+  .stage{
+    flex:1; overflow:auto; padding:24px; display:block;
+    background:radial-gradient(circle at 1px 1px,#232734 1px,transparent 0) 0 0/22px 22px;
+  }
+  #cv{
+    background:var(--paper); border-radius:4px; box-shadow:0 12px 40px rgba(0,0,0,.55);
+    transform-origin:top left; display:block;
+  }
+  #term{
+    display:none; margin:0; padding:20px 24px; min-height:100%;
+    background:#08090d; color:#cfd8e6; border:1px solid var(--line); border-radius:8px;
+    font:13px/1.85 ui-monospace,Menlo,Consolas,"Courier New",monospace;
+    white-space:pre-wrap; word-break:break-word; box-shadow:0 12px 40px rgba(0,0,0,.55);
+  }
+  #term.on{display:block}
+  button:disabled{opacity:.4; cursor:not-allowed}
+  button:disabled:hover{border-color:var(--line); color:var(--ink)}
+  #drop{
+    position:fixed; inset:0; display:none; place-items:center; z-index:9;
+    background:rgba(18,24,42,.86); color:#fff; font-size:16px; line-height:2;
+    border:2px dashed var(--accent); margin:10px; border-radius:16px; text-align:center;
+  }
+  #drop.on{display:grid}
+  #drop small{color:#9fb8ff; font-size:13px; font-weight:400}
+  details{margin:0 12px 12px; font-size:12px; color:var(--dim)}
+  details summary{cursor:pointer; color:#a9b1c4}
+  details pre{
+    background:#0d0f15; border:1px solid var(--line); border-radius:8px;
+    padding:10px; overflow:auto; color:#9fb8ff; margin:6px 0 0;
+  }
+</style>
 </head>
 <body>
-<div class="container">
-    <h1>CFP脚本运行器 <span class="tip">(或拖拽.cfp 文件)</span></h1>
-    <div class="editor-wrap" id="dropZone">
-        <div class="line-numbers" id="lineNum">1</div>
-        <textarea id="code" placeholder="写中文代码...或者拖拽本地.cfp文件到这里">字符 提示 = “你好中文解释器”
-打印(“画布上第一行文字”)
-打印(提示)
-整数 n = 666
-打印(n)
-</textarea>
+<header>
+  <h1>CFP 画布</h1>
+  <span class="tag">v1.1.0</span>
+  <span class="tag" id="mode">—</span>
+  <span class="tag file" id="fileTag" hidden></span>
+  <div class="seg" id="seg">
+    <button data-view="canvas" class="on">画布</button>
+    <button data-view="term">终端</button>
+  </div>
+</header>
+
+<main>
+  <aside>
+    <div class="row">
+      <button class="primary" id="btn-run">运行 ▶</button>
+      <button id="btn-open">打开文件</button>
+      <button id="btn-save">下载 .cfp</button>
+      <button id="btn-png">导出 PNG</button>
+      <input type="file" id="file" accept=".cfp,.txt,.json,text/plain,application/json" hidden>
     </div>
-    <div class="bar">
-        <button id="runBtn">▶ 运行</button>
+
+    <div class="editor" id="editor">
+      <div id="gutter">1</div>
+      <textarea id="code" spellcheck="false">整数 年龄 = 12
+字符 名字 = "小豆"
+
+打印("===== 你好，CFP 画布 =====")
+打印(名字 + " 今年 " + 文本(年龄) + " 岁")
+
+如果 (年龄 >= 12) {
+    打印("条件成立：可以上初中的课了")
+}
+
+整数 i = 1
+循环 (i <= 3) {
+    打印("第 " + 文本(i) + " 行")
+    i += 1
+}</textarea>
     </div>
-    <!-- 白色画布区域 -->
-    <div id="canvasBox">
-        <canvas id="screen"></canvas>
+
+    <div class="row slim">
+      <span style="font-size:12px;color:var(--dim)">服务</span>
+      <input type="text" id="base" style="flex:1" placeholder="留空自动探测 8080 / 5000">
+      <button id="btn-ping" style="padding:4px 10px;font-size:12px">探测</button>
     </div>
-    <!-- 日志：错误、变量信息 -->
-    <div id="output">等待运行...</div>
+
+    <div class="row slim">
+      <span style="font-size:12px;color:var(--dim)">缩放</span>
+      <input type="range" id="zoom" min="50" max="200" value="100">
+      <span id="zoomTxt" style="font-size:12px;color:var(--dim);min-width:42px">100%</span>
+    </div>
+
+    <div class="status" id="status">准备就绪</div>
+    <div class="panel-out" id="out" hidden></div>
+
+    <div class="hint">
+      <b>拖拽</b>：<code>.cfp</code> 文件进窗口 → 载入代码；<code>.json</code> → 直接出图。<br>
+      <b>快捷键</b>：<code>Ctrl+Enter</code> 运行，<code>Tab</code> 缩进。
+    </div>
+
+    <details>
+      <summary>接口约定（JSON 结构）</summary>
+      <pre>{
+  "ok": true,
+  "canvas": { "width": 1000, "height": 320, "line_height": 30 },
+  "cmds": [
+    { "text": "你好", "x": 0, "y": 0, "size": 24, "color": "#000000" }
+  ],
+  "output": "✅ 运行成功，无报错",
+  "errors_cn": [],
+  "errors_en": []
+}</pre>
+    </details>
+  </aside>
+
+  <div class="stage" id="stage">
+    <canvas id="cv" width="1000" height="400"></canvas>
+    <pre id="term"></pre>
+  </div>
+</main>
+
+<div id="drop">
+  松开手就载入<br>
+  <small>.cfp 载入代码　·　.json 直接画布</small>
 </div>
+
 <script>
-const codeEl = document.getElementById('code');
-const lineNumEl = document.getElementById('lineNum');
-const runBtn = document.getElementById('runBtn');
-const outputEl = document.getElementById('output');
-const canvas = document.getElementById("screen");
-const ctx = canvas.getContext("2d");
-const dropZone = document.getElementById("dropZone");
+const FONT = '"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif';
+const $ = s => document.querySelector(s);
+const cv = $('#cv'), g = cv.getContext('2d');
+let lastJson = null;
+let scale = 1;
+let userZoom = false;
+let currentName = '';      // 当前文件名，用于下载 .cfp 时取名
+let view = 'canvas';       // 'canvas' 画布 | 'term' 终端
 
-// 高清DPR修复，解决canvas文字模糊
-function setupCanvas(){
-    const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * dpr;
-    canvas.height = rect.height * dpr;
-    ctx.setTransform(1,0,0,1,0,0);
-    ctx.scale(dpr, dpr);
-    ctx.textBaseline = "top"; // y坐标按文字顶部对齐
-}
-// 更新代码框行号
-function updateLineNumber(){
-    const lines = codeEl.value.split('\n').length;
-    let s = "";
-    for(let i=1;i<=lines;i++) s += i + "\n";
-    lineNumEl.innerText = s.trimEnd();
-}
-codeEl.addEventListener('input', updateLineNumber);
-updateLineNumber();
+/* ---------------- 编辑器行号 ---------------- */
+const codeEl = $('#code'), gutter = $('#gutter'), editor = $('#editor');
 
-// ==========拖拽文件处理核心代码==========
-dropZone.addEventListener('dragover', (e)=>{
-    e.preventDefault();
-    e.stopPropagation();
-    dropZone.classList.add("drag-hint");
-})
-dropZone.addEventListener('dragleave', (e)=>{
-    e.preventDefault();
-    e.stopPropagation();
-    dropZone.classList.remove("drag-hint");
-})
-dropZone.addEventListener('drop', (e)=>{
-    e.preventDefault();
-    e.stopPropagation();
-    dropZone.classList.remove("drag-hint");
-    const files = e.dataTransfer.files;
-    if(!files || files.length === 0) return;
-    const file = files[0];
-    // 读取文本文件，.cfp本质就是utf8文本
-    const reader = new FileReader();
-    reader.onload = function(ev){
-        codeEl.value = ev.target.result;
-        updateLineNumber();
-        outputEl.textContent = `✅已载入文件：${file.name}`;
-    }
-    reader.onerror = function(){
-        outputEl.textContent = "❌读取文件失败";
-    }
-    reader.readAsText(file,"utf-8");
-})
-// =====================================
+function updateGutter(){
+  const n = codeEl.value.split('\n').length;
+  let s = '';
+  for (let i = 1; i <= n; i++) s += i + '\n';
+  gutter.textContent = s.trimEnd();
+  gutter.scrollTop = codeEl.scrollTop;
+}
+codeEl.addEventListener('input', updateGutter);
+codeEl.addEventListener('scroll', () => { gutter.scrollTop = codeEl.scrollTop; });
 
-// 清空画布为纯白色
-function clearCanvas(){
-    ctx.fillStyle="#ffffff";
-    ctx.fillRect(0, 0, canvas.width / window.devicePixelRatio, canvas.height / window.devicePixelRatio);
+codeEl.addEventListener('keydown', e => {
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const s = codeEl.selectionStart;
+    codeEl.value = codeEl.value.slice(0, s) + '    ' + codeEl.value.slice(codeEl.selectionEnd);
+    codeEl.selectionStart = codeEl.selectionEnd = s + 4;
+    updateGutter();
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runCode(); }
+});
+
+/* ---------------- 状态 / 文件名 ---------------- */
+function setStatus(text, kind){
+  const el = $('#status');
+  el.textContent = text;
+  el.className = 'status' + (kind ? ' ' + kind : '');
 }
-// 渲染后端传过来的绘图指令
-function renderDrawCommands(cmds){
-    clearCanvas();
-    for(let item of cmds){
-        ctx.font = `${item.size}px "Microsoft YaHei"`;
-        ctx.fillStyle = item.color;
-        ctx.textBaseline = "top";
-        ctx.fillText(item.text, item.x, item.y);
-    }
+function setFile(name){
+  currentName = name || '';
+  const tag = $('#fileTag');
+  if (currentName) { tag.hidden = false; tag.textContent = currentName; }
+  else { tag.hidden = true; }
 }
-// 页面初始化执行一次高清适配
-setupCanvas();
-runBtn.onclick = async function(){
-    const codeText = codeEl.value;
-    outputEl.textContent = "正在执行...";
-    setupCanvas();
-    clearCanvas();
-    try{
-        const resp = await fetch("/run",{
-            method:"POST",
-            headers:{"Content-Type":"application/json"},
-            body: JSON.stringify({code: codeText})
-        });
-        const data = await resp.json();
-        outputEl.textContent = data.result;
-        renderDrawCommands(data.draw_cmds || []);
-    }catch(e){
-        outputEl.textContent = "网络错误："+e.toString();
+
+/* ---------------- 双模式：画布 / 终端 ---------------- */
+function setView(v, remember){
+  view = (v === 'term') ? 'term' : 'canvas';
+  document.querySelectorAll('#seg button').forEach(b => {
+    b.classList.toggle('on', b.dataset.view === view);
+  });
+  $('#cv').style.display = view === 'canvas' ? 'block' : 'none';
+  $('#term').classList.toggle('on', view === 'term');
+  /* 缩放和导 PNG 只在画布模式有意义 */
+  const canvasMode = view === 'canvas';
+  $('#zoom').disabled = !canvasMode;
+  $('#btn-png').disabled = !canvasMode;
+  $('#zoomTxt').style.opacity = canvasMode ? '1' : '.4';
+  if (remember !== false) {
+    try { localStorage.setItem('cfp-view', view); } catch (e) {}
+  }
+}
+
+document.querySelectorAll('#seg button').forEach(b => {
+  b.onclick = () => setView(b.dataset.view);
+});
+
+/* ---------------- 服务地址 ---------------- */
+const CANDIDATES = ['http://127.0.0.1:8080', 'http://127.0.0.1:5000'];
+
+/* 兼容老浏览器：没有 AbortSignal.timeout 就手动 abort */
+function tsignal(ms){
+  if (window.AbortSignal && AbortSignal.timeout) return AbortSignal.timeout(ms);
+  const c = new AbortController();
+  setTimeout(() => c.abort(), ms);
+  return c.signal;
+}
+
+async function probeOne(base){
+  try {
+    const r = await fetch(base + '/api/info', { signal: tsignal(1200) });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) { return null; }
+}
+
+async function resolveBase(){
+  if (location.protocol.startsWith('http')) {
+    if (!$('#base').value) $('#base').value = location.origin;
+    return location.origin;
+  }
+  const typed = $('#base').value.trim().replace(/\/+$/, '');
+  const list = typed ? [typed] : CANDIDATES;
+  for (const b of list) {
+    if (await probeOne(b)) { $('#base').value = b; return b; }
+  }
+  return list[0];
+}
+
+$('#btn-ping').onclick = async () => {
+  setStatus('探测中…');
+  const typed = $('#base').value.trim().replace(/\/+$/, '');
+  const list = typed ? [typed] : CANDIDATES;
+  for (const b of list) {
+    const info = await probeOne(b);
+    if (info) {
+      $('#base').value = b;
+      setStatus('已连上 ' + b + '　(' + (info.impl || '?') + ' 版解释器 v' + (info.version || '?') + ')', 'ok');
+      return;
     }
+  }
+  setStatus('没探测到服务，先启动 cfp --serve 8080 或 python app.py', 'err');
+};
+
+/* ---------------- 渲染 ---------------- */
+function normalize(j){
+  if (j && Array.isArray(j.cmds)) return j;
+  /* 兼容老接口 {result, draw_cmds} */
+  const cmds = (j && j.draw_cmds) || [];
+  let bottom = 0;
+  for (const c of cmds) bottom = Math.max(bottom, (c.y || 0) + (c.size || 24));
+  return {
+    ok: !/报错|Error/.test((j && j.result) || ''),
+    canvas: { width: 1000, height: Math.max(320, bottom + 40), line_height: 30 },
+    cmds,
+    output: (j && j.result) || '',
+    errors_cn: [], errors_en: []
+  };
+}
+
+function render(raw){
+  const j = normalize(raw);
+  lastJson = j;
+
+  const W = Math.max(200, (j.canvas && j.canvas.width) || 1000);
+  const H = Math.max(120, (j.canvas && j.canvas.height) || 400);
+  const dpr = window.devicePixelRatio || 1;
+
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  cv.style.width = W + 'px';
+  cv.style.height = H + 'px';
+
+  if (!userZoom) {
+    const avail = $('#stage').clientWidth - 56;
+    scale = Math.min(1, Math.max(0.3, avail / W));
+    $('#zoom').value = Math.round(scale * 100);
+    $('#zoomTxt').textContent = Math.round(scale * 100) + '%';
+  }
+  cv.style.transform = 'scale(' + scale + ')';
+
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = '#ffffff';
+  g.fillRect(0, 0, W, H);
+  g.textBaseline = 'top';
+
+  for (const c of (j.cmds || [])) {
+    const size = c.size || 24;
+    g.font = size + 'px ' + FONT;
+    g.fillStyle = c.color || '#000000';
+    g.fillText(c.text, c.x || 0, c.y || 0);
+  }
+
+  const out = $('#out');
+  const errs = [].concat(j.errors_cn || [], j.errors_en || []);
+  if (errs.length) {
+    out.hidden = false; out.textContent = errs.join('\n'); out.style.color = '#ff9b9b';
+  } else if (j.output) {
+    out.hidden = false; out.textContent = j.output; out.style.color = '#a9b1c4';
+  } else {
+    out.hidden = true;
+  }
+
+  /* 终端模式：完全按 CLI 的样子拼——先逐行画布文字，再运行报告 */
+  const textLines = (j.cmds || []).map(c => c.text);
+  if (j.output) textLines.push(j.output);
+  $('#term').textContent = textLines.join('\n') || '（没有输出）';
+}
+
+/* ---------------- 运行 ---------------- */
+async function runCode(){
+  const code = codeEl.value;
+  const t0 = performance.now();
+  setStatus('运行中…');
+  try {
+    const base = await resolveBase();
+    const res = await fetch(base + '/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      body: code,
+      signal: tsignal(20000)
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const j = normalize(await res.json());
+    render(j);
+    const ms = Math.round(performance.now() - t0);
+    setStatus((j.ok ? '运行成功' : '运行有报错') + ' · ' + (j.cmds || []).length +
+              ' 条画布指令 · ' + ms + 'ms', j.ok ? 'ok' : 'err');
+  } catch (e) {
+    setStatus('连不上服务 —— 先跑 cfp --serve 8080 或 python app.py（' + e.message + '）', 'err');
+  }
+}
+
+/* ---------------- 载入 / 下载 ---------------- */
+function loadCode(text, name){
+  codeEl.value = text.replace(/\r\n/g, '\n');
+  updateGutter();
+  setFile(name);
+  setStatus('已载入 ' + name + '（' + codeEl.value.split('\n').length + ' 行），点运行试试', 'ok');
+}
+
+function pickFile(f){
+  if (!f) return;
+  const isJson = /\.json$/i.test(f.name) || /json/.test(f.type || '');
+  const reader = new FileReader();
+  reader.onload = ev => {
+    const text = String(ev.target.result);
+    if (isJson) {
+      try {
+        const j = JSON.parse(text);
+        render(j);
+        setStatus('已载入画布 JSON：' + f.name + ' · ' + ((j.cmds || []).length) + ' 条指令', 'ok');
+      } catch (err) {
+        setStatus('JSON 解析失败：' + err.message, 'err');
+      }
+    } else {
+      loadCode(text, f.name);
+    }
+  };
+  reader.onerror = () => setStatus('读取文件失败：' + f.name, 'err');
+  reader.readAsText(f, 'utf-8');
+}
+
+function saveText(text, filename){
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+function saveCfp(){
+  const name = currentName.replace(/\.(cfp|txt|cpp|py)$/i, '') || 'main';
+  saveText(codeEl.value, name + '.cfp');
+  setStatus('已下载 ' + name + '.cfp（' + codeEl.value.length + ' 字符）', 'ok');
+}
+
+/* ---------------- 事件 ---------------- */
+$('#btn-run').onclick = runCode;
+$('#btn-open').onclick = () => $('#file').click();
+$('#file').onchange = e => { pickFile(e.target.files[0]); e.target.value = ''; };
+$('#btn-save').onclick = saveCfp;
+$('#btn-png').onclick = () => {
+  const a = document.createElement('a');
+  a.download = (currentName.replace(/\.\w+$/, '') || 'cfp-canvas') + '.png';
+  a.href = cv.toDataURL('image/png');
+  a.click();
+  setStatus('已导出 PNG', 'ok');
+};
+$('#zoom').oninput = e => {
+  userZoom = true;
+  scale = Number(e.target.value) / 100;
+  $('#zoomTxt').textContent = e.target.value + '%';
+  cv.style.transform = 'scale(' + scale + ')';
+};
+$('#zoomTxt').ondblclick = () => { userZoom = false; if (lastJson) render(lastJson); };
+
+/* 拖拽：整个窗口接，编辑器高亮 */
+const drop = $('#drop');
+window.addEventListener('dragover', e => {
+  e.preventDefault();
+  drop.classList.add('on');
+  editor.classList.add('dragover');
+});
+window.addEventListener('dragleave', e => {
+  if (e.relatedTarget === null) {
+    drop.classList.remove('on');
+    editor.classList.remove('dragover');
+  }
+});
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  drop.classList.remove('on');
+  editor.classList.remove('dragover');
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  pickFile(f);
+});
+
+/* ---------------- 启动 ---------------- */
+updateGutter();
+let savedView = 'canvas';
+try { savedView = localStorage.getItem('cfp-view') || 'canvas'; } catch (e) {}
+setView(savedView, false);
+if (location.protocol.startsWith('http')) {
+  $('#base').value = location.origin;
+  $('#mode').textContent = '服务模式';
+  runCode();
+} else {
+  $('#mode').textContent = '离线模式';
+  render({
+    canvas: { width: 1000, height: 400 },
+    cmds: [
+      { text: 'CFP 画布已就绪', x: 0, y: 0, size: 24, color: '#000000' },
+      { text: '拖 .cfp 进来改代码，拖 .json 进来直接出图', x: 0, y: 30, size: 24, color: '#555555' }
+    ],
+    output: '', errors_cn: []
+  });
 }
 </script>
 </body>

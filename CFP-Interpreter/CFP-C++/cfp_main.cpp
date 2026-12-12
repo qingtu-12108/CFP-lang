@@ -738,6 +738,62 @@ static bool is_builtin_name(const string &n) {
     return false;
 }
 
+/* ============================================================
+   约等于 ~ ：bool < int < float < string，统一升级后严格比较
+   ============================================================ */
+
+static string cfp_float_str(double x) {
+    char buf[64];
+    if (x == (double)(long long)x && fabs(x) < 1e16) {
+        snprintf(buf, sizeof(buf), "%lld.0", (long long)x);
+        return string(buf);
+    }
+    snprintf(buf, sizeof(buf), "%.15g", x);
+    string t(buf);
+    if (t.find('.') == string::npos && t.find('e') == string::npos && t.find('E') == string::npos)
+        t += ".0";
+    return t;
+}
+
+static int cfp_rank(const CfpValue &v) {
+    if (v.is_bool()) return 0;
+    if (v.is_int()) return 1;
+    if (v.is_float()) return 2;
+    if (v.is_str()) return 3;
+    return -1;      /* 列表 / 空 / 图元：不参与约等于 */
+}
+
+static bool cfp_yue(const CfpValue &a, const CfpValue &b) {
+    int ra = cfp_rank(a), rb = cfp_rank(b);
+    if (ra < 0 || rb < 0) return false;
+    if (ra == rb) {
+        if (ra == 0) return a.as_bool() == b.as_bool();
+        if (ra == 1) return a.as_int() == b.as_int();
+        if (ra == 2) return a.as_float() == b.as_float();
+        return a.as_str() == b.as_str();
+    }
+    int t = ra > rb ? ra : rb;
+    if (t == 1) {
+        long long x = a.is_bool() ? (a.as_bool() ? 1 : 0) : a.as_int();
+        long long y = b.is_bool() ? (b.as_bool() ? 1 : 0) : b.as_int();
+        return x == y;
+    }
+    if (t == 2) {
+        double x = a.is_bool() ? (a.as_bool() ? 1.0 : 0.0)
+                  : a.is_int() ? (double)a.as_int() : a.as_float();
+        double y = b.is_bool() ? (b.as_bool() ? 1.0 : 0.0)
+                  : b.is_int() ? (double)b.as_int() : b.as_float();
+        return x == y;
+    }
+    auto tos = [](const CfpValue &v) -> string {
+        if (v.is_bool()) return v.as_bool() ? "1" : "0";
+        if (v.is_int()) return to_string(v.as_int());
+        if (v.is_float()) return cfp_float_str(v.as_float());
+        return v.as_str();
+    };
+    return tos(a) == tos(b);
+}
+
 class ExprParser {
 public:
     Runtime &rt;
@@ -810,7 +866,8 @@ private:
         for (;;) {
             skip();
             string op;
-            if (eat("==")) op = "==";
+            if (eat("~")) op = "~";
+            else if (eat("==")) op = "==";
             else if (eat("!=")) op = "!=";
             else if (eat("<=")) op = "<=";
             else if (eat(">=")) op = ">=";
@@ -825,6 +882,7 @@ private:
     }
 
     CfpValue cmp_apply(const string &op, const CfpValue &a, const CfpValue &b) {
+        if (op == "~") return CfpValue::Bool(cfp_yue(a, b));
         bool ints = a.is_int() && b.is_int();
         if (a.is_number() && b.is_number()) {
             if (ints) {
@@ -1982,6 +2040,7 @@ static string cfp_eq_to_double(const string &s) {
 
 CfpValue cfp_eval(Runtime &rt, const string &expr0, int ln, CfpVarEnv *local, bool *ok) {
     string expr = cfp_replace_kw(expr0, "不等于", "!=");
+    expr = cfp_replace_kw(expr, "约等于", "~");
     expr = cfp_replace_kw(expr, "等于", "==");
     size_t before = rt.err_cn.size();
     if (expr.empty()) {
@@ -2049,6 +2108,9 @@ CfpValue cfp_call_function(Runtime &rt, const string &name, vector<CfpValue> arg
             result = r.val;
         } catch (BreakSignal &) {
             rt.rt_err(ln, "函数 " + name + " 里 break 没有对应的循环", "break outside loop in " + name);
+        } catch (GoSignal &) {
+            rt.rt_err(ln, "go/跳转 只能写在程序主体里，不能写在函数里",
+                      "go can only be used in the top level");
         }
     }
     rt.depth--;
@@ -2061,6 +2123,36 @@ CfpValue cfp_call_function(Runtime &rt, const string &name, vector<CfpValue> arg
 
 void cfp_exec_block(Runtime &rt, const vector<StmtPtr> &ast, CfpVarEnv *local) {
     for (auto &st : ast) cfp_exec_stmt(rt, st, local);
+}
+
+/* 程序主体：带行号跳转的线性执行器 */
+void cfp_exec_toplevel(Runtime &rt, const vector<StmtPtr> &ast, int total_lines) {
+    size_t i = 0;
+    long long steps = 0;
+    const long long MAX_JUMPS = 200000;
+    while (i < ast.size()) {
+        if (++steps > MAX_JUMPS) {
+            rt.rt_err(ast[i]->ln, "跳转次数太多，可能是死循环，检查一下 go/跳转 的目标",
+                      "too many jumps, possible infinite loop");
+            return;
+        }
+        try {
+            cfp_exec_stmt(rt, ast[i], nullptr);
+            i++;
+        } catch (GoSignal &g) {
+            if (g.target <= 0 || g.target > total_lines) {
+                rt.rt_err(g.ln, "目标行号 " + to_string(g.target) + " 不存在（文件一共 " +
+                                to_string(total_lines) + " 行）",
+                          "line " + to_string(g.target) + " does not exist");
+                return;
+            }
+            size_t j = 0;
+            while (j < ast.size() && ast[j]->ln < g.target) j++;
+            if (j >= ast.size()) return;      /* 跳到文件末尾之后：结束 */
+            if (j == i) i++;                  /* 跳到本行：照常往下走 */
+            else i = j;
+        }
+    }
 }
 
 void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
@@ -2078,6 +2170,21 @@ void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
         else rt.setv(st->name, c.first);
         if (st->is_heap) rt.heap_objs.insert(st->name);
         return;
+    }
+
+    case SK::Go: {
+        bool ok2 = true;
+        CfpValue v = cfp_eval(rt, st->expr, ln, local, &ok2);
+        if (!ok2) return;
+        if (!v.is_int()) {
+            rt.rt_err(ln, "go/跳转 的行号必须是整数，写的是 " + v.to_text(),
+                      "go needs an integer line number");
+            return;
+        }
+        GoSignal g;
+        g.target = v.as_int();
+        g.ln = ln;
+        throw g;
     }
 
     case SK::Free: {
@@ -2209,7 +2316,7 @@ void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
         }
         DrawCmd d;
         d.text = line;
-        d.x = 28;
+        d.x = 0;
         d.y = rt.print_y;
         rt.draw_cmds.push_back(d);
         rt.print_y += 30;
@@ -2470,7 +2577,83 @@ void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
 }
 
 /* ============================================================
-   11. 命令行入口
+   11. 画布输出接口（JSON）
+   ============================================================ */
+
+string cfp_json_escape(const string &s) {
+    string o;
+    o.reserve(s.size() + 8);
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+            case '"':  o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char b[8];
+                    snprintf(b, sizeof(b), "\\u%04x", (unsigned)c);
+                    o += b;
+                } else {
+                    o += (char)c;   /* 中文按 UTF-8 原样输出，JSON 支持 */
+                }
+        }
+    }
+    return o;
+}
+
+string cfp_result_json(const RunResult &r, int width, int line_height) {
+    int text_bottom = 0;
+    for (auto &d : r.draw_cmds) {
+        if (d.y + d.size > text_bottom) text_bottom = d.y + d.size;
+    }
+    int height = text_bottom + 40;
+    if (height < 320) height = 320;
+
+    string j = "{\n";
+    j += "  \"ok\": ";
+    j += r.ok() ? "true" : "false";
+    j += ",\n";
+
+    j += "  \"canvas\": {\"width\": " + to_string(width) +
+         ", \"height\": " + to_string(height) +
+         ", \"line_height\": " + to_string(line_height) + "},\n";
+
+    j += "  \"cmds\": [";
+    for (size_t i = 0; i < r.draw_cmds.size(); i++) {
+        const DrawCmd &d = r.draw_cmds[i];
+        if (i) j += ",";
+        j += "\n    {\"text\": \"" + cfp_json_escape(d.text) + "\"";
+        j += ", \"x\": " + to_string(d.x);
+        j += ", \"y\": " + to_string(d.y);
+        j += ", \"size\": " + to_string(d.size);
+        j += ", \"color\": \"" + cfp_json_escape(d.color) + "\"}";
+    }
+    if (!r.draw_cmds.empty()) j += "\n  ";
+    j += "],\n";
+
+    j += "  \"output\": \"" + cfp_json_escape(r.output_text) + "\",\n";
+
+    j += "  \"errors_cn\": [";
+    for (size_t i = 0; i < r.err_cn.size(); i++) {
+        if (i) j += ", ";
+        j += "\"" + cfp_json_escape(r.err_cn[i]) + "\"";
+    }
+    j += "],\n";
+
+    j += "  \"errors_en\": [";
+    for (size_t i = 0; i < r.err_en.size(); i++) {
+        if (i) j += ", ";
+        j += "\"" + cfp_json_escape(r.err_en[i]) + "\"";
+    }
+    j += "]\n}\n";
+    return j;
+}
+
+/* ============================================================
+   12. 命令行入口 / 画布服务
    ============================================================ */
 
 static bool read_all(const char *path, string &out) {
@@ -2482,33 +2665,228 @@ static bool read_all(const char *path, string &out) {
     return true;
 }
 
+static void cfp_usage() {
+    cout << "CFP 解释器 (C++ 版) v1.1.0\n";
+    cout << "用法：\n";
+    cout << "  cfp <源码.cfp>            运行源码文件，输出到终端\n";
+    cout << "  cfp -c \"CFP代码\"          直接运行一段代码\n";
+    cout << "  cfp -j <源码.cfp>         输出画布 JSON（给前端画布用）\n";
+    cout << "  cfp -j -c \"CFP代码\"       同上，代码从命令行给\n";
+    cout << "  cfp --serve [端口]        启动画布服务，浏览器里直接跑代码\n";
+    cout << "      可选：--page 页面路径   默认 CFP画布.html\n";
+}
+
+/* 页面文件缺失时用的内置极简画布页 */
+static string cfp_builtin_page() {
+    return string(
+        "<!doctype html><meta charset=\"utf-8\"><title>CFP 画布</title>\n"
+        "<body style=\"margin:0;font:14px/1.6 system-ui;background:#f5f5f7\">\n"
+        "<div style=\"padding:10px\"><b>CFP 画布（内置简版）</b>　"
+        "<button onclick=\"run()\">运行</button></div>\n"
+        "<textarea id=\"code\" style=\"width:96%;height:180px;margin:0 2%\">打印(\"你好 CFP\")</textarea>\n"
+        "<canvas id=\"cv\" width=\"1000\" height=\"400\" style=\"display:block;margin:8px 2%;background:#fff;border:1px solid #ddd\"></canvas>\n"
+        "<script>\n"
+        "async function run(){\n"
+        "  const r=await fetch('/run',{method:'POST',body:document.getElementById('code').value});\n"
+        "  draw(await r.json());\n"
+        "}\n"
+        "function draw(j){\n"
+        "  const cv=document.getElementById('cv'),g=cv.getContext('2d');\n"
+        "  cv.width=j.canvas.width;cv.height=j.canvas.height;\n"
+        "  g.fillStyle='#fff';g.fillRect(0,0,cv.width,cv.height);\n"
+        "  g.textBaseline='top';g.fillStyle='#000';\n"
+        "  for(const c of j.cmds){g.font=c.size+'px sans-serif';g.fillStyle=c.color;g.fillText(c.text,c.x,c.y);}\n"
+        "}\n"
+        "run();\n"
+        "</script>\n");
+}
+
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+
+static void http_send(int fd, const string &status, const string &type, const string &body) {
+    string h = "HTTP/1.1 " + status + "\r\n";
+    h += "Content-Type: " + type + "\r\n";
+    h += "Content-Length: " + to_string(body.size()) + "\r\n";
+    h += "Access-Control-Allow-Origin: *\r\n";
+    h += "Access-Control-Allow-Headers: Content-Type\r\n";
+    h += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+    h += "Cache-Control: no-store\r\n";
+    h += "Connection: close\r\n\r\n";
+    h += body;
+    size_t off = 0;
+    while (off < h.size()) {
+        ssize_t n = send(fd, h.data() + off, h.size() - off, 0);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+}
+
+static void http_lower(string &s) {
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') s[i] = (char)(c - 'A' + 'a');
+    }
+}
+
+static bool cfp_serve(int port, const string &page_path) {
+    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) { cerr << "错误：创建 socket 失败\n"; return false; }
+
+    int on = 1;
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   /* 只监听本机，外部访问不到 */
+    addr.sin_port = htons((unsigned short)port);
+
+    if (bind(sfd, (sockaddr *)&addr, sizeof(addr)) < 0) {
+        cerr << "错误：端口 " << port << " 绑定失败（可能被占用，换个端口试试）\n";
+        close(sfd);
+        return false;
+    }
+    listen(sfd, 16);
+
+    string probe;
+    bool has_page = read_all(page_path.c_str(), probe);
+
+    cout << "CFP 画布服务已启动\n";
+    cout << "  画布页面： http://127.0.0.1:" << port << "/\n";
+    cout << "  运行接口： POST http://127.0.0.1:" << port << "/run\n";
+    cout << "  页面文件： " << page_path << (has_page ? "" : "（没找到，改用内置简版页面）") << "\n";
+    cout << "按 Ctrl+C 停止\n" << flush;
+
+    char tmp[8192];
+    while (true) {
+        int c = accept(sfd, nullptr, nullptr);
+        if (c < 0) continue;
+
+        string buf;
+        size_t hdr_end = string::npos;
+        while (true) {
+            ssize_t n = recv(c, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            buf.append(tmp, (size_t)n);
+            hdr_end = buf.find("\r\n\r\n");
+            if (hdr_end != string::npos) break;
+            if (buf.size() > 4u * 1024 * 1024) break;
+        }
+        if (hdr_end == string::npos) { close(c); continue; }
+
+        string head = buf.substr(0, hdr_end);
+        string body = buf.substr(hdr_end + 4);
+
+        size_t sp1 = head.find(' ');
+        size_t sp2 = (sp1 == string::npos) ? string::npos : head.find(' ', sp1 + 1);
+        string method = (sp1 == string::npos) ? string("") : head.substr(0, sp1);
+        string path = (sp2 == string::npos) ? string("/") : head.substr(sp1 + 1, sp2 - sp1 - 1);
+
+        string low = head;
+        http_lower(low);
+        size_t cp = low.find("content-length:");
+        if (cp != string::npos) {
+            size_t need = (size_t)strtoull(head.c_str() + cp + 15, nullptr, 10);
+            while (body.size() < need) {
+                ssize_t n = recv(c, tmp, sizeof(tmp), 0);
+                if (n <= 0) break;
+                body.append(tmp, (size_t)n);
+            }
+        }
+
+        if (method == "OPTIONS") {
+            http_send(c, "204 No Content", "text/plain; charset=utf-8", "");
+        } else if (method == "GET" && (path == "/" || path == "/index.html" || path == "/canvas")) {
+            string html;
+            if (!read_all(page_path.c_str(), html)) html = cfp_builtin_page();
+            http_send(c, "200 OK", "text/html; charset=utf-8", html);
+        } else if (method == "GET" && path == "/api/info") {
+            http_send(c, "200 OK", "application/json; charset=utf-8",
+                      "{\"name\":\"CFP\",\"version\":\"1.1.0\",\"impl\":\"cpp\",\"api\":[\"POST /run\"]}");
+        } else if (method == "POST" && (path == "/run" || path == "/api/run")) {
+            RunResult r = cfp_run(body);
+            http_send(c, "200 OK", "application/json; charset=utf-8", cfp_result_json(r, 1000, 30));
+        } else if (method == "GET" && path.rfind("/run", 0) == 0) {
+            http_send(c, "400 Bad Request", "application/json; charset=utf-8",
+                      "{\"ok\":false,\"error\":\"请用 POST /run，请求体直接放 CFP 源码\"}");
+        } else {
+            http_send(c, "404 Not Found", "application/json; charset=utf-8",
+                      "{\"ok\":false,\"error\":\"没有这个地址\"}");
+        }
+        close(c);
+    }
+    return true;
+}
+#else
+static bool cfp_serve(int port, const string &page_path) {
+    (void)port;
+    (void)page_path;
+    cerr << "Windows 下暂不支持 --serve。请改用：cfp -j demo.cfp > demo.json\n"
+         << "然后用浏览器打开 CFP画布.html，点「打开 JSON」加载。\n";
+    return false;
+}
+#endif
+
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        cout << "CFP 解释器 (C++ 版)\n";
-        cout << "用法：\n";
-        cout << "  cfp <源码.cfp>     运行源码文件\n";
-        cout << "  cfp -c \"CFP代码\"   直接运行一段代码\n";
-        return 0;
+    bool as_json = false;
+    bool serve = false;
+    int port = 8080;
+    string page = "CFP画布.html";
+    string code;
+    string file;
+
+    for (int i = 1; i < argc; i++) {
+        string a = argv[i];
+        if (a == "-j" || a == "--json") {
+            as_json = true;
+        } else if (a == "--serve") {
+            serve = true;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') {
+                port = atoi(argv[++i]);
+            }
+        } else if (a == "--port" && i + 1 < argc) {
+            port = atoi(argv[++i]);
+        } else if (a == "--page" && i + 1 < argc) {
+            page = argv[++i];
+        } else if (a == "-c" && i + 1 < argc) {
+            code = argv[++i];
+        } else if (a == "-h" || a == "--help") {
+            cfp_usage();
+            return 0;
+        } else if (!a.empty() && a[0] == '-') {
+            cerr << "错误：不认识的参数 " << a << "\n";
+            cfp_usage();
+            return 1;
+        } else {
+            file = a;
+        }
     }
 
-    string code;
-    if (string(argv[1]) == "-c") {
-        if (argc < 3) {
-            cerr << "错误：-c 后面要跟一段 CFP 代码\n";
-            return 1;
+    if (serve) return cfp_serve(port, page) ? 0 : 1;
+
+    if (code.empty()) {
+        if (file.empty()) {
+            cfp_usage();
+            return 0;
         }
-        code = argv[2];
-    } else {
-        if (!read_all(argv[1], code)) {
-            cerr << "错误：打不开文件：" << argv[1] << "\n";
+        if (!read_all(file.c_str(), code)) {
+            cerr << "错误：打不开文件：" << file << "\n";
             return 1;
         }
     }
 
     RunResult r = cfp_run(code);
 
+    if (as_json) {
+        cout << cfp_result_json(r, 1000, 30);
+        return r.ok() ? 0 : 1;
+    }
+
     for (auto &d : r.draw_cmds) cout << d.text << "\n";
     cout << r.output_text << "\n";
     return 0;
 }
-//（注：内容由AI生成）

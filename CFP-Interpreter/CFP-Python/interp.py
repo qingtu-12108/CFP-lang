@@ -171,6 +171,13 @@ class ContinueSignal(Exception):
     pass
 
 
+class GoSignal(Exception):
+    """go(行号) / 跳转(行号)：把执行指针挪到指定行"""
+    def __init__(self, target, ln):
+        self.target = target
+        self.ln = ln
+
+
 class ReturnSignal(Exception):
     def __init__(self, value):
         self.value = value
@@ -874,6 +881,16 @@ def parse_statement(s, ln, rt):
                f"invalid assignment target '{left}'")
         return None
 
+    # go(行号) / 跳转(行号)
+    for kw in ("go", "跳转"):
+        if s.startswith(kw + "(") and s.endswith(")"):
+            inner = s[len(kw) + 1:-1].strip()
+            if not inner:
+                rt.err(ln, f"{kw} 里面要写行号，例如 {kw}(10)",
+                       f"'{kw}' needs a line number")
+                return None
+            return {"t": "go", "ln": ln, "expr": inner}
+
     # 函数调用语句（含 列表.添加() 这种 对象.方法 形式）
     if match_call_text(s) is not None:
         return {"t": "call", "ln": ln, "text": s}
@@ -962,6 +979,7 @@ def make_namespace(rt, local_env, ln=0):
     ns["True"] = True
     ns["False"] = False
     ns["None"] = None
+    ns["_yue"] = cfp_yue
     ns["__builtins__"] = SAFE_BUILTINS
     for fname in rt.funcs:
         if IDENT_RE.match(fname):
@@ -991,6 +1009,77 @@ POW_NEG = re.compile(
     r"(\d+(?:\.\d+)?|[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*\^")
 
 SINGLE_EQ = re.compile(r"(?<![=<>!])=(?!=)")
+
+
+def cfp_float_str(x):
+    """浮点转文本：2.0 -> "2.0"，3.14 -> "3.14"（和 C++ 版一致）"""
+    if x != x or x in (float("inf"), float("-inf")):
+        return str(x)
+    if x == int(x) and abs(x) < 1e16:
+        return str(int(x)) + ".0"
+    t = format(x, ".15g")
+    if "." not in t and "e" not in t and "E" not in t:
+        t += ".0"
+    return t
+
+
+def cfp_type_rank(v):
+    """bool < int < float < string；别的（列表/空/图元）返回 None"""
+    if isinstance(v, bool):
+        return 0
+    if isinstance(v, int):
+        return 1
+    if isinstance(v, float):
+        return 2
+    if isinstance(v, str):
+        return 3
+    return None
+
+
+def cfp_to_rank(v, rank):
+    r = cfp_type_rank(v)
+    if r is None:
+        return None
+    if rank == 0:
+        return bool(v)
+    if rank == 1:                      # 公共类型 int
+        if r == 0:
+            return 1 if v else 0
+        if r == 1:
+            return v
+        return None
+    if rank == 2:                      # 公共类型 float
+        if r == 0:
+            return 1.0 if v else 0.0
+        if r == 1:
+            return float(v)
+        if r == 2:
+            return v
+        return None
+    # 公共类型 string
+    if r == 0:
+        return "1" if v else "0"
+    if r == 1:
+        return str(v)
+    if r == 2:
+        return cfp_float_str(v)
+    return v
+
+
+def cfp_yue(a, b):
+    """≈（写成 ~）约等于：对称，向上取公共类型再严格比较"""
+    ra, rb = cfp_type_rank(a), cfp_type_rank(b)
+    if ra is None or rb is None:
+        # 列表 / 空 / 图元：不参与弱相等，一律 false
+        return False
+    if ra == rb:
+        return a == b
+    target = max(ra, rb)
+    x = cfp_to_rank(a, target)
+    y = cfp_to_rank(b, target)
+    if x is None or y is None:
+        return False
+    return x == y
 
 
 def eq_to_double(text):
@@ -1146,6 +1235,112 @@ def rewrite_list_methods(expr):
     return expr
 
 
+_BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
+
+
+def _rewrite_brackets(text, fn):
+    """把每对括号里的内容交给 fn 处理，引号里的不动"""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "\"'":
+            j = i + 1
+            while j < n:
+                if text[j] == ch and text[j - 1] != "\\":
+                    break
+                j += 1
+            out.append(text[i:j + 1])
+            i = j + 1
+            continue
+        if ch in _BRACKET_PAIRS:
+            stack = [ch]
+            j = i + 1
+            quote = None
+            while j < n:
+                c = text[j]
+                if quote:
+                    if c == quote and text[j - 1] != "\\":
+                        quote = None
+                elif c in "\"'":
+                    quote = c
+                elif c in _BRACKET_PAIRS:
+                    stack.append(c)
+                elif stack and c == _BRACKET_PAIRS[stack[-1]]:
+                    stack.pop()
+                    if not stack:
+                        break
+                j += 1
+            if j >= n:
+                out.append(text[i:])
+                break
+            out.append(ch + fn(text[i + 1:j]) + _BRACKET_PAIRS[ch])
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_at(text, sep, literal=False):
+    """按 sep 在括号外、引号外切分"""
+    parts, cur = [], []
+    depth = 0
+    quote = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            cur.append(ch)
+            if ch == quote and text[i - 1] != "\\":
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if depth == 0:
+            if literal and text.startswith(sep, i):
+                parts.append("".join(cur))
+                cur = []
+                i += len(sep)
+                continue
+            if not literal and ch == sep:
+                parts.append("".join(cur))
+                cur = []
+                i += 1
+                continue
+        cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def rewrite_yue(text):
+    """把 a ~ b 改写成 _yue(a, b)；括号里的先递归处理"""
+    if "~" not in text:
+        return text
+    text = _rewrite_brackets(text, rewrite_yue)
+    for lop in (" or ", " and "):
+        segs = _split_at(text, lop, literal=True)
+        if len(segs) > 1:
+            return lop.join(rewrite_yue(x) for x in segs)
+    parts = _split_at(text, "~")
+    if len(parts) > 1:
+        expr = "_yue(" + parts[0].strip() + ", " + parts[1].strip() + ")"
+        for k in range(2, len(parts)):
+            expr = "_yue(" + expr + ", " + parts[k].strip() + ")"
+        return expr
+    return text
+
+
 def prepare_expr(expr):
     """乘方符号 ^、中文方法名、都在这儿统一翻译"""
     expr = POW_NEG.sub(lambda m: "(" + m.group(1) + ") ^", expr)
@@ -1159,9 +1354,10 @@ def prepare_expr(expr):
 def eval_expr(rt, expr, ln, local_env):
     if expr is None:
         return None
+    expr = replace_outside_quotes(expr, "约等于", " ~ ")
     expr = replace_outside_quotes(expr, "不等于", "!=")
     expr = replace_outside_quotes(expr, "等于", "==")
-    expr = prepare_expr(eq_to_double(expr))
+    expr = rewrite_yue(prepare_expr(eq_to_double(expr)))
     try:
         return eval(expr, make_namespace(rt, local_env, ln))
     except ReturnSignal:
@@ -1297,8 +1493,44 @@ def call_function(rt, name, args, caller_local, ln=0):
         except BreakSignal:
             rt.rt_err(ln, f"函数 {name} 里 break 没有对应的循环",
                       f"break outside loop in {name}")
+        except GoSignal:
+            rt.rt_err(ln, "go/跳转 只能写在程序主体里，不能写在函数里",
+                      "go can only be used in the top level")
     rt.depth -= 1
     return result
+
+
+MAX_JUMPS = 200000
+
+
+def exec_toplevel(rt, ast, total_lines):
+    """程序主体：按行号跳转的线性执行器（go/跳转 在这里生效）"""
+    i = 0
+    steps = 0
+    while i < len(ast):
+        steps += 1
+        if steps > MAX_JUMPS:
+            rt.rt_err(ast[i]["ln"], "跳转次数太多，可能是死循环，检查一下 go/跳转 的目标",
+                      "too many jumps, possible infinite loop")
+            return
+        st = ast[i]
+        try:
+            exec_stmt(rt, st, None)
+            i += 1
+        except GoSignal as g:
+            if g.target <= 0 or g.target > total_lines:
+                rt.rt_err(g.ln, f"目标行号 {g.target} 不存在（文件一共 {total_lines} 行）",
+                          f"line {g.target} does not exist")
+                return
+            j = 0
+            while j < len(ast) and ast[j]["ln"] < g.target:
+                j += 1
+            if j >= len(ast):
+                return            # 跳到文件末尾之后：程序结束
+            if j == i:
+                i += 1            # 跳到本行：照常往下走
+            else:
+                i = j
 
 
 def exec_block(rt, ast, local_env):
@@ -1309,6 +1541,17 @@ def exec_block(rt, ast, local_env):
 def exec_stmt(rt, stmt, local_env):
     t = stmt["t"]
     ln = stmt["ln"]
+
+    # ---------- 跳转 ----------
+    if t == "go":
+        v = eval_expr(rt, stmt["expr"], ln, local_env)
+        if rt.err_cn:
+            return
+        if isinstance(v, bool) or not isinstance(v, int):
+            rt.rt_err(ln, f"go/跳转 的行号必须是整数，写的是 {v}",
+                      "go needs an integer line number")
+            return
+        raise GoSignal(v, ln)
 
     # ---------- 变量声明 ----------
     if t == "decl":
@@ -1728,7 +1971,7 @@ def run_interpreter(code_text):
 
     if not rt.err_cn:
         try:
-            exec_block(rt, ast, None)
+            exec_toplevel(rt, ast, len(code_text.split("\n")))
         except BreakSignal:
             rt.rt_err(0, "跳出 出现在循环外", "break used outside loop")
         except ContinueSignal:
@@ -1776,12 +2019,71 @@ def run_interpreter(code_text):
     return {
         "output_text": "\n".join(buf),
         "draw_cmds": rt.draw_cmds,
+        "err_cn": rt.err_cn,
+        "err_en": rt.err_en,
+    }
+
+
+# ============================================================
+# 13. 画布输出接口（与 C++ 版 cfp_result_json 完全同构）
+# ============================================================
+
+def canvas_json(result, width=1000, line_height=30):
+    """
+    把 run_interpreter 的返回值转成画布 JSON（普通 dict，可直接 json.dumps）。
+    结构和 C++ 版 cfp -j 的输出一模一样，前端一套代码两边通用。
+    """
+    cmds = result.get("draw_cmds", [])
+    err_cn = result.get("err_cn", [])
+    err_en = result.get("err_en", [])
+
+    bottom = 0
+    for c in cmds:
+        b = c.get("y", 0) + c.get("size", 24)
+        if b > bottom:
+            bottom = b
+    height = bottom + 40
+    if height < 320:
+        height = 320
+
+    return {
+        "ok": not err_cn,
+        "canvas": {"width": width, "height": height, "line_height": line_height},
+        "cmds": [
+            {
+                "text": c.get("text", ""),
+                "x": c.get("x", 0),
+                "y": c.get("y", 0),
+                "size": c.get("size", 24),
+                "color": c.get("color", "#000000"),
+            }
+            for c in cmds
+        ],
+        "output": result.get("output_text", ""),
+        "errors_cn": err_cn,
+        "errors_en": err_en,
     }
 
 
 if __name__ == "__main__":
     import sys
-    src = sys.stdin.read() if not sys.stdin.isatty() else ""
+
+    argv = sys.argv[1:]
+    as_json = "-j" in argv or "--json" in argv
+    files = [a for a in argv if not a.startswith("-")]
+
+    if files:
+        with open(files[0], encoding="utf-8") as f:
+            src = f.read()
+    else:
+        src = "" if sys.stdin.isatty() else sys.stdin.read()
+
     if src.strip():
-        print(run_interpreter(src)["output_text"])
-#（注：内容由AI生成）
+        res = run_interpreter(src)
+        if as_json:
+            import json as _json
+            print(_json.dumps(canvas_json(res), ensure_ascii=False, indent=2))
+        else:
+            for _c in res["draw_cmds"]:
+                print(_c["text"])
+            print(res["output_text"])
