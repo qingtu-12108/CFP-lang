@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+*.exe
+*.o
+*.out
+build/
+bin/
+temp/
+test_output/
+.vscode/*
+!.vscode/settings.json

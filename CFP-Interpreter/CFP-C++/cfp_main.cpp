@@ -718,10 +718,10 @@ static bool ident_byte(unsigned char c) {
 }
 
 static const char *BUILTINS[] = {
-    "len", "text", "int", "real", "abs", "min", "max",
-    "rnd", "rng", "list", "sum", "ord", "chr", "sort", "rev", "BOOL", "char",
-    /* 兼容旧英文名 */
-    "str", "float", "round", "range", "sorted", "reversed", "bool", nullptr
+    "len", "text", "int", "float", "bool", "string", "list", "abs", "min", "max",
+    "rnd", "rng", "sum", "ord", "chr", "sort", "rev",
+    /* 兼容旧英文名（不建议再用） */
+    "str", "real", "BOOL", "char", "round", "range", "sorted", "reversed", nullptr
 };
 
 static bool is_builtin_name(const string &n) {
@@ -1308,7 +1308,7 @@ static string cfp_alias_builtin(const string &n) {
     if (n == "整数" || n == "转整数") return "int";
     if (n == "浮点" || n == "转浮点" || n == "real") return "float";
     if (n == "布尔" || n == "转布尔" || n == "BOOL") return "bool";
-    if (n == "字符" || n == "char") return "char";
+    if (n == "字符" || n == "string" || n == "char") return "char";
     if (n == "转编码") return "ord";
     if (n == "转字符") return "chr";
     if (n == "text") return "str";
@@ -1894,7 +1894,7 @@ CfpValue ExprParser::call_builtin(const string &raw_name, vector<CfpValue> &args
         int cp = u8_dec(args[0].as_str(), pos);
         return CfpValue::Int(cp);
     }
-    if (name == "char") {
+    if (name == "char") {   /* 字符(65) -> "A"，英文名 string */
         if (!need(1)) return CfpValue::Nil();
         const CfpValue &v = args[0];
         if (v.is_int()) {
@@ -2076,6 +2076,26 @@ void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
         if (!c.second) return;
         if (local) (*local)[st->name] = c.first;
         else rt.setv(st->name, c.first);
+        if (st->is_heap) rt.heap_objs.insert(st->name);
+        return;
+    }
+
+    case SK::Free: {
+        bool done = false;
+        if (local) {
+            auto it = local->find(st->name);
+            if (it != local->end()) { local->erase(it); done = true; }
+        }
+        if (!done) {
+            auto it2 = rt.env.find(st->name);
+            if (it2 != rt.env.end()) { rt.env.erase(it2); done = true; }
+        }
+        if (!done) {
+            rt.rt_err(ln, "删除 的变量「" + st->name + "」不存在",
+                      "cannot delete '" + st->name + "'");
+            return;
+        }
+        rt.heap_objs.erase(st->name);
         return;
     }
 
@@ -2383,7 +2403,13 @@ void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
         }
 
         if (has_times) {
-            for (long long k = 0; k < times; k++) {
+            /* 次数循环自动生成计数变量 i（1 到 times）；已有 i 就沿用 */
+            CfpVarEnv &scope2 = local ? *local : rt.env;
+            if (local == nullptr &&
+                std::find(rt.env_order.begin(), rt.env_order.end(), "i") == rt.env_order.end())
+                rt.env_order.push_back("i");
+            for (long long k = 1; k <= times; k++) {
+                scope2["i"] = CfpValue::Int(k);
                 try { cfp_exec_block(rt, st->body, local); }
                 catch (BreakSignal &) { break; }
                 catch (ContinueSignal &) { continue; }

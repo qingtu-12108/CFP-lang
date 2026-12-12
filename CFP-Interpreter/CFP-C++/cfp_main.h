@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cctype>
 #include <algorithm>
+#include <set>
 
 using namespace std;
 
@@ -92,7 +93,7 @@ struct DrawCmd {
    ============================================================ */
 
 enum class SK {
-    Decl, Assign, SetIndex, Print, If, Loop, LoopCount, LoopIter, LoopCFor, Break, Continue, Pass, Return, FuncDef, Call, Group
+    Decl, Assign, SetIndex, Print, If, Loop, LoopCount, LoopIter, LoopCFor, Break, Continue, Pass, Return, FuncDef, Call, Free, Group
 };
 
 struct Stmt;
@@ -112,6 +113,7 @@ struct Stmt {
     string name;        // Decl / Assign / FuncDef / Call
     string expr;        // Decl / Assign / SetIndex / Return
     string op;          // Assign : "+" "-" "*" "/"
+    bool is_heap = false;   // Decl : 堆 / new 声明的堆变量
 
     vector<string> items;              // Print / SetIndex（下标链）
     vector<IfBranch> branches;         // If
@@ -136,6 +138,7 @@ struct FuncInfo {
 struct Runtime {
     CfpVarEnv env;
     vector<string> env_order;   // 变量定义顺序，用于输出【全部变量】
+    set<string> heap_objs;      // 堆变量：程序结束自动回收
     map<string, FuncInfo> funcs;
 
     vector<string> err_cn;

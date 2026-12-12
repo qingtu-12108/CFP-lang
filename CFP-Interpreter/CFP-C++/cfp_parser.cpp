@@ -12,7 +12,32 @@ static const string KW_FOR    = "for";
 static const string KW_PRINT  = "打印";
 static const string KW_RET    = "返回";
 
-static const char *TYPE_WORDS[] = {"整数", "浮点", "布尔", "字符", "列表", nullptr};
+/* 类型名：中文 + 英文短名 int / float / string / bool / list */
+struct TypeAlias { const char *word; const char *canon; };
+static const TypeAlias TYPE_ALIASES[] = {
+    {"整数", "整数"}, {"int", "整数"},
+    {"浮点", "浮点"}, {"float", "浮点"}, {"real", "浮点"},
+    {"布尔", "布尔"}, {"bool", "布尔"}, {"BOOL", "布尔"},
+    {"字符", "字符"}, {"string", "字符"}, {"str", "字符"}, {"char", "字符"},
+    {"列表", "列表"}, {"list", "列表"},
+    {nullptr, nullptr}
+};
+
+/* 识别开头的类型名，返回规范中文名，否则返回 "" */
+static string cfp_type_word(const string &s, size_t &used) {
+    used = 0;
+    for (int k = 0; TYPE_ALIASES[k].word; k++) {
+        string w = TYPE_ALIASES[k].word;
+        if (s.compare(0, w.size(), w) != 0) continue;
+        if ((unsigned char)w[0] < 0x80 && s.size() > w.size()) {
+            unsigned char nx = (unsigned char)s[w.size()];
+            if (isalnum(nx) || nx == '_' || nx >= 0x80) continue;   /* intx 不算 int */
+        }
+        used = w.size();
+        return TYPE_ALIASES[k].canon;
+    }
+    return "";
+}
 
 /* ============================================================
    1. 函数头 / 形参
@@ -25,13 +50,9 @@ static bool bad_func_header(const string &text, string &head) {
     if (lp == string::npos || lp == 0) return false;
     head = cfp_trim(text.substr(0, lp));
     if (cfp_starts_with(head, "函数") || cfp_starts_with(head, "定义")) return true;
-    for (int k = 0; TYPE_WORDS[k]; k++) {
-        string ty = TYPE_WORDS[k];
-        if (head.size() > ty.size() && cfp_starts_with(head, ty)) {
-            if (cfp_is_ident(cfp_trim(head.substr(ty.size())))) return true;
-        }
-    }
-    return false;
+    size_t used = 0;
+    if (cfp_type_word(head, used).empty()) return false;
+    return cfp_is_ident(cfp_trim(head.substr(used)));
 }
 
 static bool match_func_header(const string &text, string &name, string &param_str) {
@@ -112,13 +133,11 @@ static bool parse_params(const string &param_str, int ln, Runtime &rt,
         string p = cfp_trim(raw);
         if (p.empty()) continue;
         string ptype, pname;
-        for (int k = 0; TYPE_WORDS[k]; k++) {
-            string ty = TYPE_WORDS[k];
-            if (cfp_starts_with(p, ty)) {
-                string rem = cfp_trim(p.substr(ty.size()));
-                if (!rem.empty() && cfp_is_ident(rem)) ptype = ty;
-                break;
-            }
+        size_t used = 0;
+        string ty = cfp_type_word(p, used);
+        if (!ty.empty()) {
+            string rem = cfp_trim(p.substr(used));
+            if (!rem.empty() && cfp_is_ident(rem)) ptype = ty;
         }
         pname = ptype.empty() ? p : cfp_trim(p.substr(ptype.size()));
         if (!cfp_is_ident(pname)) {
@@ -201,12 +220,42 @@ static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
         }
     }
 
-    /* 变量声明 */
-    for (int k = 0; TYPE_WORDS[k]; k++) {
-        string t = TYPE_WORDS[k];
-        if (cfp_starts_with(s, t) && s.find('=') != string::npos &&
-            !cfp_starts_with(s, t + "(")) {
-            string rest = cfp_trim(s.substr(t.size()));
+    /* 删除(x) / delete(x) 手动释放堆变量 */
+    for (const string &kw : {string("删除"), string("delete")}) {
+        if (cfp_starts_with(s, kw + "(") && s.back() == ')') {
+            string inner = cfp_trim(s.substr(kw.size() + 1, s.size() - kw.size() - 2));
+            if (cfp_is_ident(inner)) {
+                auto p = mk(SK::Free);
+                p->name = inner;
+                return p;
+            }
+        }
+    }
+
+    /* 堆 类型 名 = 值 / new 类型 名 = 值 */
+    for (const string &kw : {string("堆"), string("new")}) {
+        if (cfp_starts_with(s, kw) && s.size() > kw.size()) {
+            unsigned char nx = (unsigned char)s[kw.size()];
+            if (isalnum(nx) || nx == '_' || nx >= 0x80) continue;
+            auto inner = parse_statement(cfp_trim(s.substr(kw.size())), ln, rt);
+            if (!inner) return nullptr;
+            if (inner->kind != SK::Decl) {
+                rt.err(ln, kw + " 后面要跟变量声明，例如 堆 int a = 2",
+                       "'" + kw + "' must be followed by a declaration");
+                return nullptr;
+            }
+            inner->is_heap = true;
+            return inner;
+        }
+    }
+
+    /* 变量声明（中文类型名，或 int / float / string / bool / list） */
+    {
+        size_t tused = 0;
+        string t = cfp_type_word(s, tused);
+        if (!t.empty() && s.find('=') != string::npos &&
+            !cfp_starts_with(cfp_trim(s.substr(tused)), "(")) {
+            string rest = cfp_trim(s.substr(tused));
             vector<string> parts = cfp_split_top_level(rest, '=');
             if (parts.size() < 2) {
                 rt.err(ln, "变量声明必须写成「" + t + " 名字 = 值」",
@@ -241,10 +290,11 @@ static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
     }
 
     /* 类型关键字开头但不是合法声明 */
-    for (int k = 0; TYPE_WORDS[k]; k++) {
-        string t = TYPE_WORDS[k];
+    {
+        size_t tused = 0;
+        string t = cfp_type_word(s, tused);
         string fn2, ps2;
-        if (cfp_starts_with(s, t) && !match_func_header(s, fn2, ps2)) {
+        if (!t.empty() && !match_func_header(s, fn2, ps2)) {
             rt.err(ln, "变量声明必须写成「" + t + " 名字 = 值」", "declaration must be '" + t + " name = value'");
             return nullptr;
         }
@@ -470,13 +520,11 @@ static void parse_body_inner(const vector<TreeNodePtr> &nodes, Runtime &rt, vect
                     string lhs = cfp_trim(a.substr(0, eq));
                     string rhs = cfp_trim(a.substr(eq + 1));
                     string ty;
-                    for (int k = 0; TYPE_WORDS[k]; k++) {
-                        string t0 = TYPE_WORDS[k];
-                        if (cfp_starts_with(lhs, t0) && cfp_is_ident(cfp_trim(lhs.substr(t0.size())))) {
-                            ty = t0;
-                            lhs = cfp_trim(lhs.substr(t0.size()));
-                            break;
-                        }
+                    size_t lused = 0;
+                    string t0 = cfp_type_word(lhs, lused);
+                    if (!t0.empty() && cfp_is_ident(cfp_trim(lhs.substr(lused)))) {
+                        ty = t0;
+                        lhs = cfp_trim(lhs.substr(lused));
                     }
                     if (!cfp_is_ident(lhs) || rhs.empty()) {
                         rt.err(ln, "循环的第一段要写成 变量 = 初值，例如 整数 i = 1",
@@ -611,6 +659,79 @@ static vector<string> dedup(const vector<string> &in) {
     return out;
 }
 
+/* ============================================================
+   4.5 无限递归静态检测（执行前就报错）
+   ============================================================ */
+
+static bool cfp_expr_calls(const string &expr, const string &fname) {
+    if (expr.empty()) return false;
+    size_t p = 0;
+    while ((p = expr.find(fname, p)) != string::npos) {
+        bool left_ok = (p == 0);
+        if (!left_ok) {
+            unsigned char c = (unsigned char)expr[p - 1];
+            left_ok = !(isalnum(c) || c == '_' || c >= 0x80);
+        }
+        size_t q = p + fname.size();
+        while (q < expr.size() && isspace((unsigned char)expr[q])) q++;
+        if (left_ok && q < expr.size() && expr[q] == '(') return true;
+        p += fname.size();
+    }
+    return false;
+}
+
+static bool cfp_has_branch(const vector<StmtPtr> &body) {
+    for (auto &st : body) {
+        if (!st) continue;
+        if (st->kind == SK::If || st->kind == SK::Loop || st->kind == SK::LoopCount ||
+            st->kind == SK::LoopIter || st->kind == SK::LoopCFor)
+            return true;
+    }
+    return false;
+}
+
+static void cfp_scan_rec(const vector<StmtPtr> &body, const string &fname,
+                         bool conditional, int &hit) {
+    for (auto &st : body) {
+        if (!st) continue;
+        vector<string> exprs;
+        if (!st->expr.empty()) exprs.push_back(st->expr);
+        if (!st->cond.empty()) exprs.push_back(st->cond);
+        for (auto &it : st->items) exprs.push_back(it);
+        if (st->kind == SK::LoopCFor) {
+            if (!st->init_expr.empty() && !conditional && cfp_expr_calls(st->init_expr, fname))
+                hit = st->ln;
+        }
+        for (auto &e : exprs)
+            if (!conditional && cfp_expr_calls(e, fname) && !hit) hit = st->ln;
+
+        if (st->kind == SK::If) {
+            for (auto &br : st->branches) cfp_scan_rec(br.body, fname, true, hit);
+            continue;
+        }
+        if (st->kind == SK::Loop || st->kind == SK::LoopCount ||
+            st->kind == SK::LoopIter || st->kind == SK::LoopCFor) {
+            cfp_scan_rec(st->body, fname, true, hit);
+            continue;
+        }
+        if (st->kind == SK::Return || st->kind == SK::Break || st->kind == SK::Continue)
+            break;   /* 后面同层代码不可达 */
+    }
+}
+
+static void cfp_check_infinite_recursion(const vector<StmtPtr> &ast, Runtime &rt) {
+    for (auto &st : ast) {
+        if (!st || st->kind != SK::FuncDef) continue;
+        if (cfp_has_branch(st->body)) continue;   /* 有判断/循环：可能存在出口，不拦 */
+        int hit = 0;
+        cfp_scan_rec(st->body, st->name, false, hit);
+        if (hit) {
+            rt.err(hit, "函数「" + st->name + "」在自己里面直接调用自己，没有停止条件，会无限递归",
+                   "infinite recursion in '" + st->name + "'");
+        }
+    }
+}
+
 RunResult cfp_run(const string &code_text) {
     Runtime rt;
 
@@ -619,6 +740,8 @@ RunResult cfp_run(const string &code_text) {
     auto ast = cfp_parse_body(tree, rt);
 
     cfp_register_functions(rt, ast);
+
+    if (rt.err_cn.empty()) cfp_check_infinite_recursion(ast, rt);
 
     if (rt.err_cn.empty()) {
         try {
@@ -629,6 +752,10 @@ RunResult cfp_run(const string &code_text) {
             rt.rt_err(0, "返回 出现在函数外", "return used outside function");
         }
     }
+
+    /* 程序运行完毕：没有手动删除的堆变量自动回收 */
+    for (auto &n : rt.heap_objs) rt.env.erase(n);
+    rt.heap_objs.clear();
 
     rt.err_cn = dedup(rt.err_cn);
     rt.err_en = dedup(rt.err_en);

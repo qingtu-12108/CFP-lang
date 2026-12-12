@@ -10,7 +10,29 @@ import re
 # 1. 基础常量
 # ============================================================
 
-TYPE_WORDS = ("整数", "浮点", "布尔", "字符", "列表")
+# 类型名：中文为主，英文别名 int / float / string / bool / list
+TYPE_CANON = ("整数", "浮点", "布尔", "字符", "列表")
+TYPE_ALIAS = {
+    "整数": "整数", "int": "整数",
+    "浮点": "浮点", "float": "浮点", "real": "浮点",
+    "布尔": "布尔", "bool": "布尔", "BOOL": "布尔",
+    "字符": "字符", "string": "字符", "str": "字符", "char": "字符",
+    "列表": "列表", "list": "列表",
+}
+TYPE_WORDS = tuple(sorted(TYPE_ALIAS, key=len, reverse=True))
+
+_IDENT_TAIL = re.compile(r"[\w\u4e00-\u9fff]")
+
+
+def match_type_word(text):
+    """识别开头的类型名，返回 (规范中文名, 剩下的文本) 或 (None, None)"""
+    for w in TYPE_WORDS:
+        if text.startswith(w):
+            rest = text[len(w):]
+            if w.isascii() and rest and _IDENT_TAIL.match(rest[0]):
+                continue          # intx 这种不算 int
+            return TYPE_ALIAS[w], rest
+    return None, None
 
 # 全角 -> 半角（仅引号外生效）
 FULL2HALF = {
@@ -108,15 +130,16 @@ def _cfp_to_char(v):
 
 
 SAFE_BUILTINS = {
-    # 英文
-    "len": len, "text": str, "int": int, "real": float,
+    # 英文（类型名当转换函数：int / float / string / bool / list）
+    "len": len, "text": str, "int": int, "float": float, "string": _cfp_to_char,
+    "bool": bool, "list": list,
     "abs": abs, "min": min, "max": max, "rnd": round,
     "rng": lambda *a: list(range(*a)), "list": list, "sum": sum,
     "ord": ord, "chr": chr,
     "sort": _cfp_sorted, "rev": _cfp_reversed,
-    "BOOL": bool, "char": _cfp_to_char,
-    # 兼容旧英文名（超过四个字母，不建议再用）
-    "str": str, "float": float, "round": round,
+    "char": _cfp_to_char,
+    # 兼容旧英文名（不建议再用）
+    "str": str, "real": float, "BOOL": bool, "round": round,
     "range": lambda *a: list(range(*a)),
     "sorted": _cfp_sorted, "reversed": _cfp_reversed,
     "enumerate": _cfp_enumerate, "zip": _cfp_zip, "bool": bool,
@@ -167,6 +190,7 @@ class Runtime:
         self.print_y = 0
         self.depth = 0       # 函数递归深度
         self.loop_count = 0  # 循环次数保护
+        self.heap_objs = set()   # 堆变量名：程序结束自动回收
 
     # ---- 报错 ----
     def err(self, ln, cn, en):
@@ -785,10 +809,31 @@ def parse_statement(s, ln, rt):
                 return None
             return {"t": "print", "ln": ln, "items": items}
 
-    # 变量声明
-    for t in TYPE_WORDS:
-        if s.startswith(t) and "=" in s and not s.startswith(t + "("):
-            rest = s[len(t):].strip()
+    # 删除(x) / delete(x) 手动释放堆变量
+    for kw in ("删除", "delete"):
+        if s.startswith(kw + "(") and s.endswith(")"):
+            inner = s[len(kw) + 1:-1].strip()
+            if IDENT_RE.fullmatch(inner):
+                return {"t": "free", "ln": ln, "name": inner}
+
+    # 堆 类型 名 = 值 / new 类型 名 = 值
+    for kw in ("堆", "new"):
+        if s.startswith(kw) and len(s) > len(kw) and not _IDENT_TAIL.match(s[len(kw)]):
+            inner = parse_statement(s[len(kw):].strip(), ln, rt)
+            if inner is None:
+                return None
+            if inner["t"] != "decl":
+                rt.err(ln, f"{kw} 后面要跟变量声明，例如 堆 int a = 2",
+                       f"'{kw}' must be followed by a declaration")
+                return None
+            inner["heap"] = True
+            return inner
+
+    # 变量声明（中文类型名，或 int / float / string / bool / list）
+    t, rest_raw = match_type_word(s)
+    if t is not None and "=" in s and not rest_raw.strip().startswith("("):
+        if True:
+            rest = rest_raw.strip()
             parts = split_top_level(rest, "=")
             if len(parts) < 2:
                 rt.err(ln, f"变量声明必须写成「{t} 名字 = 值」",
@@ -1275,6 +1320,19 @@ def exec_stmt(rt, stmt, local_env):
         if not ok:
             return
         (local_env if local_env is not None else rt.env)[stmt["name"]] = val
+        if stmt.get("heap"):
+            rt.heap_objs.add(stmt["name"])
+        return
+
+    # ---------- 删除/delete 释放堆变量 ----------
+    if t == "free":
+        name = stmt["name"]
+        scope = local_env if local_env is not None else rt.env
+        if name not in scope:
+            rt.rt_err(ln, f"删除 的变量「{name}」不存在", f"cannot delete '{name}'")
+            return
+        del scope[name]
+        rt.heap_objs.discard(name)
         return
 
     # ---------- 赋值 ----------
@@ -1503,7 +1561,10 @@ def exec_stmt(rt, stmt, local_env):
             if not rt.err_cn and isinstance(v, int) and not isinstance(v, bool):
                 times = v
         if times is not None:
-            for _ in range(times):
+            # 次数循环自动生成计数变量 i（1 到 times）；已有 i 就沿用，不另建
+            scope = local_env if local_env is not None else rt.env
+            for k in range(1, times + 1):
+                scope["i"] = k
                 try:
                     exec_block(rt, stmt["body"], local_env)
                 except BreakSignal:
@@ -1579,6 +1640,81 @@ def register_functions(rt, ast):
             register_functions(rt, stmt["body"])
 
 
+# ============================================================
+# 无限递归静态检测（执行前就报错）
+# ============================================================
+
+_SELF_CALL_CACHE = {}
+
+
+def _expr_calls_self(expr, fname):
+    if not expr:
+        return False
+    pat = r"(?<![\w\u4e00-\u9fff])" + re.escape(fname) + r"\s*\("
+    return re.search(pat, expr) is not None
+
+
+def _scan_block(stmts, fname, conditional, hits):
+    """conditional=True 表示这段代码在判断/循环里，不一定执行，不算必然无限递归"""
+    for st in stmts:
+        if st is None:
+            continue
+        t = st.get("t")
+        if t == "func":
+            continue
+        exprs = []
+        for k in ("expr", "cond", "text"):
+            if st.get(k):
+                exprs.append(st[k])
+        for e in st.get("items") or []:
+            exprs.append(e)
+        if t == "loop_cfor":
+            for k in ("init", "update"):
+                sub = st.get(k)
+                if sub:
+                    _scan_block([sub], fname, conditional, hits)
+        for e in exprs:
+            if not conditional and _expr_calls_self(e, fname):
+                hits.append(st.get("ln", 0))
+        if t == "if":
+            for br in st.get("branches") or []:
+                _scan_block(br[1] or [], fname, True, hits)
+            continue
+        if t in ("loop", "loop_count", "loop_iter", "loop_cfor"):
+            _scan_block(st.get("body") or [], fname, True, hits)
+            continue
+        if t == "return":
+            break          # 返回之后同一层不可达
+        if t in ("break", "continue"):
+            break
+
+
+def _has_branch(stmts):
+    """函数体里有没有 如果 / 循环 —— 有就说明这条递归有出口的可能，不拦"""
+    for st in stmts:
+        if st is None:
+            continue
+        if st.get("t") in ("if", "loop", "loop_count", "loop_iter", "loop_cfor"):
+            return True
+    return False
+
+
+def check_infinite_recursion(ast, rt):
+    """函数体里一条直线走到头、还直接调用自己 -> 必然无限递归，解析完就报错"""
+    for st in ast:
+        if st is None or st.get("t") != "func":
+            continue
+        body = st.get("body") or []
+        if _has_branch(body):
+            continue
+        hits = []
+        _scan_block(body, st["name"], False, hits)
+        if hits:
+            rt.err(hits[0],
+                   f"函数「{st['name']}」在自己里面直接调用自己，没有停止条件，会无限递归",
+                   f"infinite recursion in '{st['name']}'")
+
+
 def run_interpreter(code_text):
     """
     返回 {"output_text": str, "draw_cmds": [...]}
@@ -1586,6 +1722,9 @@ def run_interpreter(code_text):
     rt = Runtime()
     ast = compile_code(code_text, rt)
     register_functions(rt, ast)
+
+    if not rt.err_cn:
+        check_infinite_recursion(ast, rt)
 
     if not rt.err_cn:
         try:
@@ -1605,6 +1744,12 @@ def run_interpreter(code_text):
                 seen.add(x)
                 out.append(x)
         return out
+
+    # 程序运行完毕：没有手动删除的堆变量自动回收
+    for _name in list(rt.heap_objs):
+        if _name in rt.env:
+            del rt.env[_name]
+    rt.heap_objs.clear()
 
     rt.err_cn = dedup(rt.err_cn)
     rt.err_en = dedup(rt.err_en)
