@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CFP 画布 · v1.1.0</title>
+<title>CFP 画布 · v1.2.0</title>
 <style>
   :root{
     --bg:#11131a; --panel:#191c25; --line:#272b36; --ink:#e8eaf0; --dim:#8b93a7;
@@ -112,7 +112,7 @@
 <body>
 <header>
   <h1>CFP 画布</h1>
-  <span class="tag">v1.1.0</span>
+  <span class="tag">v1.2.0</span>
   <span class="tag" id="mode">—</span>
   <span class="tag file" id="fileTag" hidden></span>
   <div class="seg" id="seg">
@@ -133,20 +133,16 @@
 
     <div class="editor" id="editor">
       <div id="gutter">1</div>
-      <textarea id="code" spellcheck="false">整数 年龄 = 12
-字符 名字 = "小豆"
+      <textarea id="code" spellcheck="false">导入 画布
+CFP width = 900
 
-打印("===== 你好，CFP 画布 =====")
-打印(名字 + " 今年 " + 文本(年龄) + " 岁")
+打印("你好，CFP 工作台", h1)
+打印("左边是资源管理器，右边是编辑器", h3, "#1665C0")
+打印("点上面的「运行」，这里会变成画布", h4, "#888888")
 
-如果 (年龄 >= 12) {
-    打印("条件成立：可以上初中的课了")
-}
-
-整数 i = 1
-循环 (i <= 3) {
-    打印("第 " + 文本(i) + " 行")
-    i += 1
+整数 a = 3
+如果 (a == 3) {
+    打印("条件成立，标题能写 h1~h6", h5, "#00897B")
 }</textarea>
     </div>
 

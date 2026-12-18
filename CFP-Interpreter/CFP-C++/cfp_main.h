@@ -99,7 +99,8 @@ struct DrawCmd {
    ============================================================ */
 
 enum class SK {
-    Decl, Assign, SetIndex, Print, If, Loop, LoopCount, LoopIter, LoopCFor, Break, Continue, Pass, Return, FuncDef, Call, Free, Go, Group
+    Decl, Assign, SetIndex, Print, If, Loop, LoopCount, LoopIter, LoopCFor, Break, Continue, Pass, Return, FuncDef, Call, Free, Go, Group,
+    CanvasImport, CanvasSet
 };
 
 struct Stmt;
@@ -122,6 +123,8 @@ struct Stmt {
     bool is_heap = false;   // Decl : 堆 / new 声明的堆变量
 
     vector<string> items;              // Print / SetIndex（下标链）
+    string tag;                        // Print : h1~h6 标题级，空 = 正文
+    string color;                      // Print / CanvasSet : #rrggbb
     vector<IfBranch> branches;         // If
     string cond;                       // Loop / SetIndex（下表表达式）
     vector<StmtPtr> body;              // Loop / FuncDef / Group
@@ -152,6 +155,10 @@ struct Runtime {
 
     vector<DrawCmd> draw_cmds;
     int print_y = 0;
+    int canvas_w = 1000;      // CFP width
+    int canvas_h = 0;         // CFP height，0 = 自动
+    int canvas_lh = 30;       // CFP line_height（名义行距）
+    bool canvas_imported = false;   // 导入 画布
 
     int depth = 0;
     long long loop_count = 0;
@@ -176,6 +183,12 @@ bool cfp_ends_with(const string &s, const string &suffix);
 vector<string> cfp_split_top_level(const string &s, char sep);
 int cfp_find_top_eq(const string &s);
 size_t cfp_utf8_len(const string &s);
+
+/* 画布字号 / 样式 */
+int cfp_heading_size(const string &tag);
+int cfp_line_step(int size);
+bool cfp_style_tag(const string &s, string &tag);
+bool cfp_style_color(const string &s, string &color);
 string cfp_py_repr(const CfpValue &v);
 
 /* ============================================================
@@ -224,6 +237,9 @@ struct RunResult {
     vector<DrawCmd> draw_cmds;
     vector<string> err_cn;
     vector<string> err_en;
+    int canvas_width = 1000;
+    int canvas_height = 0;   // 0 = 自动
+    int line_height = 30;
     bool ok() const { return err_cn.empty(); }
 };
 

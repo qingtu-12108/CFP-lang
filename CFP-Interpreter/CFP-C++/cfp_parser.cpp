@@ -154,6 +154,13 @@ static bool parse_params(const string &param_str, int ln, Runtime &rt,
    2. 单条语句
    ============================================================ */
 
+/* 条件里的单个 = 当成相等比较：如果(a=3) 等价于 如果(a==3) */
+static string cfp_cond_eq(const string &c) {
+    int i = cfp_find_top_eq(c);
+    if (i < 0) return c;
+    return c.substr(0, i + 1) + "=" + c.substr(i + 1);
+}
+
 static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
     auto mk = [&](SK k) {
         auto p = make_shared<Stmt>();
@@ -200,18 +207,125 @@ static StmtPtr parse_statement(const string &s, int ln, Runtime &rt) {
         return p;
     }
 
+    /* 导入 画布 / import 画布 */
+    for (const string &kw : {string("导入"), string("import"), string("加载")}) {
+        if (s == kw || cfp_starts_with(s, kw + " ") || cfp_starts_with(s, kw + "(") ||
+            cfp_starts_with(s, kw + "（")) {
+            string rest = cfp_trim(s.substr(kw.size()));
+            bool trimming = true;
+            while (trimming && !rest.empty()) {
+                trimming = false;
+                if (rest.front() == '(') { rest = cfp_trim(rest.substr(1)); trimming = true; }
+                else if (cfp_starts_with(rest, "（")) { rest = cfp_trim(rest.substr(3)); trimming = true; }
+                else if (cfp_starts_with(rest, "\"") || cfp_starts_with(rest, "'") ||
+                         cfp_starts_with(rest, "\xE2\x80\x9C")) {
+                    rest = cfp_trim(rest.substr(rest[0] == '\xE2' ? 3 : 1)); trimming = true;
+                }
+                if (rest.empty()) break;
+                if (rest.back() == ')') { rest = cfp_trim(rest.substr(0, rest.size() - 1)); trimming = true; }
+                else if (cfp_ends_with(rest, "）")) { rest = cfp_trim(rest.substr(0, rest.size() - 3)); trimming = true; }
+                else if (rest.back() == '"' || rest.back() == '\'' ||
+                         cfp_ends_with(rest, "\xE2\x80\x9D")) {
+                    size_t cut = cfp_ends_with(rest, "\xE2\x80\x9D") ? 3 : 1;
+                    rest = cfp_trim(rest.substr(0, rest.size() - cut)); trimming = true;
+                }
+            }
+            if (rest == "画布" || rest == "canvas" || rest == "Canvas") {
+                auto p = mk(SK::CanvasImport);
+                return p;
+            }
+            if (rest.empty()) {
+                rt.err(ln, "导入 后面要写模块名，例如 导入 画布", "'import' needs a module name");
+                return nullptr;
+            }
+            rt.err(ln, "没有名为「" + rest + "」的模块，目前只支持：导入 画布",
+                   "no module '" + rest + "', only '导入 画布' is supported");
+            return nullptr;
+        }
+    }
+
+    /* CFP width = 900 / CFP height = 600 / CFP line_height = 30 */
+    if (cfp_starts_with(s, "CFP") && s.size() > 3 &&
+        (s[3] == ' ' || s[3] == '\t' || s[3] == '.')) {
+        string body = cfp_trim(s.substr(3));
+        if (!body.empty() && body[0] == '.') body = cfp_trim(body.substr(1));
+        size_t eqpos = body.find('=');
+        string key = "";
+        string val = "";
+        if (eqpos == string::npos) {
+            rt.err(ln, "画布设置要写成 CFP width = 900 / CFP height = 600 / CFP line_height = 30",
+                   "canvas setting must be 'CFP width = 900' style");
+            return nullptr;
+        }
+        key = cfp_trim(body.substr(0, eqpos));
+        val = cfp_trim(body.substr(eqpos + 1));
+        if (key == "宽度") key = "width";
+        else if (key == "高度") key = "height";
+        else if (key == "行距") key = "line_height";
+        else if (key == "line-height") key = "line_height";
+        if (key != "width" && key != "height" && key != "line_height") {
+            rt.err(ln, "画布设置只认 CFP width / height / line_height（也可以写 宽度/高度/行距）",
+                   "canvas setting supports width / height / line_height only");
+            return nullptr;
+        }
+        if (val.empty()) {
+            rt.err(ln, "CFP " + key + " 等号右边不能为空", "CFP " + key + " needs a value");
+            return nullptr;
+        }
+        auto p = mk(SK::CanvasSet);
+        p->name = key;
+        p->expr = val;
+        return p;
+    }
+
     /* 打印 / print */
     for (const string &kw : {KW_PRINT, string("say"), string("print")}) {
         string inner;
         if (match_kw_paren(s, kw, inner)) {
-            vector<string> items;
-            for (const string &x : cfp_split_top_level(inner, ',')) items.push_back(cfp_trim(x));
-            if (items.size() == 1 && items[0].empty()) {
+            vector<string> raw_items;
+            for (const string &x : cfp_split_top_level(inner, ',')) raw_items.push_back(cfp_trim(x));
+            if (raw_items.size() == 1 && raw_items[0].empty()) {
                 rt.err(ln, "打印内容不能为空", "print content cannot be empty");
                 return nullptr;
             }
             auto p = mk(SK::Print);
-            p->items = items;
+            string tg, col;
+            for (const string &x : raw_items) {
+                if (cfp_style_tag(x, tg)) {
+                    if (!p->tag.empty()) {
+                        rt.err(ln, "打印 里标题级只能写一个（h1~h6 挑一个）",
+                               "only one heading tag per 打印");
+                        return nullptr;
+                    }
+                    p->tag = tg;
+                    continue;
+                }
+                {
+                    string t2 = cfp_trim(x);
+                    bool looks_tag = false;
+                    if (t2.size() == 2 && (t2[0] == 'h' || t2[0] == 'H') && t2[1] >= '0' && t2[1] <= '9') looks_tag = true;
+                    if (cfp_starts_with(t2, "标题") && t2.size() == string("标题").size() + 1 &&
+                        t2.back() >= '0' && t2.back() <= '9') looks_tag = true;
+                    if (looks_tag) {
+                        rt.err(ln, "标题级只支持 h1~h6（h" + string(1, t2.back()) + " 不存在）",
+                               "heading tag must be h1~h6");
+                        return nullptr;
+                    }
+                }
+                if (cfp_style_color(x, col)) {
+                    if (!p->color.empty()) {
+                        rt.err(ln, "打印 里颜色只能写一个", "only one color per 打印");
+                        return nullptr;
+                    }
+                    p->color = col;
+                    continue;
+                }
+                p->items.push_back(x);
+            }
+            if (p->items.empty()) {
+                rt.err(ln, "打印内容不能为空", "print content cannot be empty");
+                return nullptr;
+            }
             return p;
         }
         if (cfp_starts_with(s, kw + "(")) {
@@ -455,7 +569,7 @@ static void parse_body_inner(const vector<TreeNodePtr> &nodes, Runtime &rt, vect
             p->ln = ln;
 
             IfBranch br;
-            br.cond = cond;
+            br.cond = cfp_cond_eq(cond);
             parse_body_inner(nd->body, rt, br.body);
             p->branches.push_back(br);
             i++;
@@ -465,7 +579,7 @@ static void parse_body_inner(const vector<TreeNodePtr> &nodes, Runtime &rt, vect
                 string c2;
                 if (!nx->header.empty() && match_kw_paren(nx->header, KW_ELSEIF, c2)) {
                     IfBranch b2;
-                    b2.cond = c2;
+                    b2.cond = cfp_cond_eq(c2);
                     parse_body_inner(nx->body, rt, b2.body);
                     p->branches.push_back(b2);
                     i++;
@@ -811,5 +925,8 @@ RunResult cfp_run(const string &code_text) {
     r.draw_cmds = rt.draw_cmds;
     r.err_cn = rt.err_cn;
     r.err_en = rt.err_en;
+    r.canvas_width = rt.canvas_w;
+    r.canvas_height = rt.canvas_h;
+    r.line_height = rt.canvas_lh;
     return r;
 }

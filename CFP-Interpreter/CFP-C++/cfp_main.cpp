@@ -140,6 +140,78 @@ string cfp_py_repr(const CfpValue &v) {
 }
 
 /* ============================================================
+   1.5 画布字号 / 样式（h1~h6、#rrggbb）
+   ============================================================ */
+
+int cfp_heading_size(const string &tag) {
+    if (tag == "h1") return 48;
+    if (tag == "h2") return 36;
+    if (tag == "h3") return 28;
+    if (tag == "h4") return 24;
+    if (tag == "h5") return 20;
+    if (tag == "h6") return 16;
+    return 24;   /* 正文 */
+}
+
+/* 一行占多高：正文 24 -> 30，标题按字号等比放大 */
+int cfp_line_step(int size) {
+    int step = (int)(size * 1.25 + 0.5);
+    return step < 20 ? 20 : step;
+}
+
+static bool cfp_hex6(const string &h) {
+    if (h.size() != 6) return false;
+    for (char c : h) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+    }
+    return true;
+}
+
+/* 去掉一层引号：ASCII 的 " ' 和全角的 “ ” */
+static string cfp_strip_quotes(string t) {
+    t = cfp_trim(t);
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        if (!t.empty() && (t.front() == '"' || t.front() == '\'')) { t.erase(t.begin()); changed = true; }
+        else if (cfp_starts_with(t, "\xE2\x80\x9C")) { t.erase(0, 3); changed = true; }
+        if (!t.empty() && (t.back() == '"' || t.back() == '\'')) { t.pop_back(); changed = true; }
+        else if (cfp_ends_with(t, "\xE2\x80\x9D")) { t.erase(t.size() - 3); changed = true; }
+        t = cfp_trim(t);
+    }
+    return t;
+}
+
+/* h1~h6 / 标题1~标题6 -> h1..h6 */
+bool cfp_style_tag(const string &raw, string &tag) {
+    string t = cfp_strip_quotes(raw);
+    if (t.size() == 2 && (t[0] == 'h' || t[0] == 'H') && t[1] >= '1' && t[1] <= '6') {
+        tag = string("h") + t[1];
+        return true;
+    }
+    if (cfp_starts_with(t, "标题") && t.size() == string("标题").size() + 1) {
+        char d = t.back();
+        if (d >= '1' && d <= '6') { tag = string("h") + d; return true; }
+    }
+    return false;
+}
+
+/* #RGB / #RRGGBB（可以带引号） -> #rrggbb */
+bool cfp_style_color(const string &raw, string &color) {
+    string t = cfp_strip_quotes(raw);
+    if (t.size() < 2 || t[0] != '#') return false;
+    string h = t.substr(1);
+    if (h.size() == 3) {
+        if (!cfp_hex6(h + h)) return false;
+        color = "#" + string(1, h[0]) + string(1, h[0]) + string(1, h[1]) + string(1, h[1]) + string(1, h[2]) + string(1, h[2]);
+        return true;
+    }
+    if (!cfp_hex6(h)) return false;
+    color = "#" + h;
+    return true;
+}
+
+/* ============================================================
    2. 报错
    ============================================================ */
 
@@ -403,6 +475,45 @@ static string logic_pass(const string &in, bool &in_block, bool &in_long) {
     return out;
 }
 
+/* 英文关键字别名：if -> 如果、else if -> 否则如果、else -> 否则、while -> 循环
+   只改行首那个关键字，字符串里的内容不动 */
+static string cfp_alias_line(const string &s) {
+    string t = s;
+
+    auto kw_at = [&](const char *kw) -> bool {
+        string k(kw);
+        if (t.compare(0, k.size(), k) != 0) return false;
+        if (t.size() == k.size()) return true;
+        char nx = t[k.size()];
+        return nx == '(' || nx == ' ' || nx == '\t';
+    };
+
+    if (kw_at("else")) {
+        string rest = cfp_trim(t.substr(4));
+        if (cfp_starts_with(rest, "if(") || cfp_starts_with(rest, "if (")) {
+            size_t p = rest.find('(');
+            return "否则如果" + rest.substr(p);
+        }
+        if (cfp_starts_with(rest, "{")) rest = cfp_trim(rest.substr(1));
+        if (rest.empty() || rest == "{") return "否则";
+        if (!rest.empty() && rest[0] == '(') return "否则" + rest;
+        return t;
+    }
+    if (kw_at("if")) {
+        string rest = cfp_trim(t.substr(2));
+        if (rest.empty()) return "如果";
+        if (rest[0] == '(') return "如果" + rest;
+        return t;
+    }
+    if (kw_at("while")) {
+        string rest = cfp_trim(t.substr(5));
+        if (rest.empty()) return "循环";
+        if (rest[0] == '(') return "循环" + rest;
+        return t;
+    }
+    return t;
+}
+
 vector<pair<string, int>> cfp_preprocess(const string &code) {
     vector<pair<string, int>> res;
     bool in_block = false;
@@ -421,7 +532,7 @@ vector<pair<string, int>> cfp_preprocess(const string &code) {
         if (!raw.empty() && raw.back() == '\r') raw.pop_back();
         string half = width_pass(raw);
         string fin = logic_pass(half, in_block, in_long);
-        res.emplace_back(cfp_trim(fin), ln);
+        res.emplace_back(cfp_alias_line(cfp_trim(fin)), ln);
     }
     return res;
 }
@@ -2305,6 +2416,45 @@ void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
         return;
     }
 
+    case SK::CanvasImport: {
+        rt.canvas_imported = true;
+        return;
+    }
+
+    case SK::CanvasSet: {
+        bool ok = true;
+        CfpValue v = cfp_eval(rt, st->expr, ln, local, &ok);
+        if (!ok) return;
+        if (!v.is_number() || v.is_bool()) {
+            rt.rt_err(ln, "CFP " + st->name + " 后面要写数字，例如 CFP width = 900",
+                      "CFP " + st->name + " needs a number");
+            return;
+        }
+        long long n = v.is_int() ? v.as_int() : (long long)(v.as_float());
+        if (st->name == "width") {
+            if (n < 200 || n > 8000) {
+                rt.rt_err(ln, "CFP width 要在 200~8000 之间", "CFP width must be 200~8000");
+                return;
+            }
+            rt.canvas_w = (int)n;
+        } else if (st->name == "height") {
+            if (n != 0 && (n < 120 || n > 20000)) {
+                rt.rt_err(ln, "CFP height 要在 120~20000 之间（0 表示自动）",
+                          "CFP height must be 120~20000 (0 = auto)");
+                return;
+            }
+            rt.canvas_h = (int)n;
+        } else {
+            if (n < 10 || n > 400) {
+                rt.rt_err(ln, "CFP line_height 要在 10~400 之间",
+                          "CFP line_height must be 10~400");
+                return;
+            }
+            rt.canvas_lh = (int)n;
+        }
+        return;
+    }
+
     case SK::Print: {
         string line;
         for (size_t k = 0; k < st->items.size(); k++) {
@@ -2314,12 +2464,15 @@ void cfp_exec_stmt(Runtime &rt, const StmtPtr &st, CfpVarEnv *local) {
             if (k) line += " ";
             line += v.to_text();
         }
+        int size = cfp_heading_size(st->tag);
         DrawCmd d;
         d.text = line;
         d.x = 0;
         d.y = rt.print_y;
+        d.size = size;
+        d.color = st->color.empty() ? string("#000000") : st->color;
         rt.draw_cmds.push_back(d);
-        rt.print_y += 30;
+        rt.print_y += cfp_line_step(size);
         return;
     }
 
@@ -2605,12 +2758,15 @@ string cfp_json_escape(const string &s) {
 }
 
 string cfp_result_json(const RunResult &r, int width, int line_height) {
+    if (r.canvas_width > 0) width = r.canvas_width;
+    if (r.line_height > 0) line_height = r.line_height;
     int text_bottom = 0;
     for (auto &d : r.draw_cmds) {
         if (d.y + d.size > text_bottom) text_bottom = d.y + d.size;
     }
     int height = text_bottom + 40;
     if (height < 320) height = 320;
+    if (r.canvas_height > 0) height = r.canvas_height;
 
     string j = "{\n";
     j += "  \"ok\": ";
@@ -2666,7 +2822,7 @@ static bool read_all(const char *path, string &out) {
 }
 
 static void cfp_usage() {
-    cout << "CFP 解释器 (C++ 版) v1.1.0\n";
+    cout << "CFP 解释器 (C++ 版) v1.2.0\n";
     cout << "用法：\n";
     cout << "  cfp <源码.cfp>            运行源码文件，输出到终端\n";
     cout << "  cfp -c \"CFP代码\"          直接运行一段代码\n";
@@ -2806,7 +2962,7 @@ static bool cfp_serve(int port, const string &page_path) {
             http_send(c, "200 OK", "text/html; charset=utf-8", html);
         } else if (method == "GET" && path == "/api/info") {
             http_send(c, "200 OK", "application/json; charset=utf-8",
-                      "{\"name\":\"CFP\",\"version\":\"1.1.0\",\"impl\":\"cpp\",\"api\":[\"POST /run\"]}");
+                      "{\"name\":\"CFP\",\"version\":\"1.2.0\",\"impl\":\"cpp\",\"api\":[\"POST /run\"]}");
         } else if (method == "POST" && (path == "/run" || path == "/api/run")) {
             RunResult r = cfp_run(body);
             http_send(c, "200 OK", "application/json; charset=utf-8", cfp_result_json(r, 1000, 30));
@@ -2866,7 +3022,19 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (serve) return cfp_serve(port, page) ? 0 : 1;
+    if (serve) {
+        /* 默认页面名对不上时自动找常见文件名，免得一开服务就是内置简版 */
+        string probe;
+        if (!read_all(page.c_str(), probe)) {
+            for (const char *alt : {"CFP前端.html", "CFP画布.html", "index.html"}) {
+                if (read_all(alt, probe)) {
+                    page = alt;
+                    break;
+                }
+            }
+        }
+        return cfp_serve(port, page) ? 0 : 1;
+    }
 
     if (code.empty()) {
         if (file.empty()) {
