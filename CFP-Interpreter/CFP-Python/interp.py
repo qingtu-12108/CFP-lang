@@ -187,6 +187,48 @@ class ReturnSignal(Exception):
 # 3. 运行时上下文
 # ============================================================
 
+# 画布字号体系：正文 24，标题 h1~h6 逐级收小
+BODY_SIZE = 24
+HEADING_SIZE = {"h1": 48, "h2": 36, "h3": 28, "h4": 24, "h5": 20, "h6": 16}
+
+STYLE_TAG_RE = re.compile(r"^([hH][1-6]|标题\s*[1-6])$")
+STYLE_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def heading_size(tag):
+    """h1 -> 48；不认识的标签回落到正文 24"""
+    return HEADING_SIZE.get(tag, BODY_SIZE)
+
+
+def line_step(size):
+    """一行占多高：正文 24 -> 30，标题按比例放大，行距跟着字号走"""
+    return max(20, int(round(size * 1.25)))
+
+
+def match_style_tag(text):
+    """打印(...) 里的 h1~h6 / 标题1~标题6，返回规范标签 h1..h6"""
+    t = text.strip().strip('"\'“”')
+    m = STYLE_TAG_RE.match(t)
+    if not m:
+        return None
+    raw = m.group(1).lower()
+    if raw.startswith("标题"):
+        raw = "h" + raw[-1]
+    return raw
+
+
+def match_style_color(text):
+    """打印(...) 里的 #RGB / #RRGGBB（可以带引号），返回 #rrggbb"""
+    t = text.strip().strip('"\'“”').strip()
+    m = STYLE_COLOR_RE.match(t)
+    if not m:
+        return None
+    hexs = m.group(1)
+    if len(hexs) == 3:
+        hexs = "".join(c * 2 for c in hexs)
+    return "#" + hexs
+
+
 class Runtime:
     def __init__(self):
         self.env = {}        # 全局变量
@@ -195,6 +237,10 @@ class Runtime:
         self.err_en = []
         self.draw_cmds = []
         self.print_y = 0
+        self.canvas_w = 1000     # CFP width，默认 1000
+        self.canvas_h = 0        # CFP height，0 = 按内容自动算
+        self.canvas_lh = 30      # 名义行距（正文 24 对应 30）
+        self.canvas_imported = False   # 导入 画布 之后为 True
         self.depth = 0       # 函数递归深度
         self.loop_count = 0  # 循环次数保护
         self.heap_objs = set()   # 堆变量名：程序结束自动回收
@@ -449,6 +495,12 @@ def tight_block_header(text):
     只压关键字和左括号之间的空格，括号里面的内容不动"""
     t = re.sub(r"^(否则)\s*(如果)\s*\(", r"否则如果(", text.strip())
     t = re.sub(r"^(如果|否则如果|循环|for)\s*\(", lambda m: m.group(1) + "(", t)
+    # 英文别名：if / else if / else / while
+    t = re.sub(r"^else\s+if\s*\(", "否则如果(", t)
+    t = re.sub(r"^else\s*\(", "否则(", t)
+    t = re.sub(r"^if\s*\(", "如果(", t)
+    t = re.sub(r"^while\s*\(", "循环(", t)
+    t = re.sub(r"^(else|if|while)$", lambda m: {"else": "否则", "if": "如果", "while": "循环"}[m.group(1)], t)
     return t
 
 
@@ -570,7 +622,7 @@ def parse_body(node_list, rt):
                 rt.err(ln, "如果 缺少右括号 )", "if missing right bracket )")
                 i += 1
                 continue
-            cond = hs[len("如果("):rp]
+            cond = normalize_cond(hs[len("如果("):rp])
             branches = [(cond, parse_body(blk["body"], rt))]
             i += 1
             # 收集 否则如果 / 否则
@@ -579,7 +631,7 @@ def parse_body(node_list, rt):
                 hs2 = h["s"] if h else ""
                 if hs2.startswith("否则如果("):
                     rp2 = hs2.rfind(")")
-                    cond2 = hs2[len("否则如果("):rp2] if rp2 > 0 else ""
+                    cond2 = normalize_cond(hs2[len("否则如果("):rp2]) if rp2 > 0 else ""
                     branches.append((cond2, parse_body(node_list[i]["body"], rt)))
                     i += 1
                     continue
@@ -713,6 +765,17 @@ def split_top_level(text, sep):
     return out
 
 
+def normalize_cond(s):
+    """条件里的单个 = 当成相等比较：if(a=3) 等价于 if(a==3)"""
+    t = s
+    for _ in range(4):
+        i = find_top_eq(t)
+        if i < 0:
+            break
+        t = t[:i] + "=" + t[i:]
+    return t
+
+
 def find_top_eq(s):
     """找到最外层、非比较运算符的 =（赋值用）"""
     dep = 0
@@ -802,6 +865,39 @@ def parse_statement(s, ln, rt):
             return None
         return {"t": "return", "ln": ln, "expr": rest}
 
+    # 导入 画布 / import 画布
+    for kw in ("导入", "import", "加载"):
+        if s == kw or s.startswith(kw + " ") or s.startswith(kw + "("):
+            rest = s[len(kw):].strip()
+            rest = rest.strip("()（）").strip().strip('"\'“”').strip()
+            if rest in ("画布", "canvas", "Canvas"):
+                return {"t": "canvas_import", "ln": ln}
+            if not rest:
+                rt.err(ln, "导入 后面要写模块名，例如 导入 画布",
+                       "'import' needs a module name")
+                return None
+            rt.err(ln, f"没有名为「{rest}」的模块，目前只支持：导入 画布",
+                   f"no module '{rest}', only '导入 画布' is supported")
+            return None
+
+    # CFP width = 900 / CFP height = 600 / CFP line_height = 30
+    if s.startswith("CFP") and len(s) > 3 and (s[3] in " .\t·"):
+        m = re.match(
+            r"^CFP\s*(?:\.\s*)?(width|height|line_height|line-height|宽度|高度|行距)\s*=\s*(.+)$",
+            s, re.I)
+        if not m:
+            rt.err(ln, "画布设置要写成 CFP width = 900 / CFP height = 600 / CFP line_height = 30",
+                   "canvas setting must be 'CFP width = 900' style")
+            return None
+        key = m.group(1).lower()
+        key = {"宽度": "width", "高度": "height", "行距": "line_height"}.get(key, key)
+        key = "line_height" if key == "line-height" else key
+        expr = m.group(2).strip()
+        if not expr:
+            rt.err(ln, f"CFP {key} 等号右边不能为空", f"CFP {key} needs a value")
+            return None
+        return {"t": "canvas_set", "ln": ln, "name": key, "expr": expr}
+
     # 打印 / print
     for kw in ("打印", "say", "print"):
         if s.startswith(kw + "("):
@@ -814,7 +910,34 @@ def parse_statement(s, ln, rt):
             if items == [""]:
                 rt.err(ln, "打印内容不能为空", "print content cannot be empty")
                 return None
-            return {"t": "print", "ln": ln, "items": items}
+            tag, color, content = None, None, []
+            for x in items:
+                tg = match_style_tag(x)
+                if tg is not None:
+                    if tag is not None:
+                        rt.err(ln, "打印 里标题级只能写一个（h1~h6 挑一个）",
+                               "only one heading tag per 打印")
+                        return None
+                    tag = tg
+                    continue
+                if re.match(r"^([hH][0-9]|标题\s*[0-9])$", x.strip().strip('"\'“”')):
+                    rt.err(ln, f"标题级只支持 h1~h6（{x.strip()} 不存在）",
+                           "heading tag must be h1~h6")
+                    return None
+                col = match_style_color(x)
+                if col is not None:
+                    if color is not None:
+                        rt.err(ln, "打印 里颜色只能写一个",
+                               "only one color per 打印")
+                        return None
+                    color = col
+                    continue
+                content.append(x)
+            if not content:
+                rt.err(ln, "打印内容不能为空", "print content cannot be empty")
+                return None
+            return {"t": "print", "ln": ln, "items": content,
+                    "tag": tag, "color": color}
 
     # 删除(x) / delete(x) 手动释放堆变量
     for kw in ("删除", "delete"):
@@ -1672,14 +1795,48 @@ def exec_stmt(rt, stmt, local_env):
                 return
             parts.append(to_text(v))
         line = " ".join(parts)
+        size = heading_size(stmt.get("tag") or "")
         rt.draw_cmds.append({
             "text": line,
             "x": 0,
             "y": rt.print_y,
-            "size": 24,
-            "color": "#000000",
+            "size": size,
+            "color": stmt.get("color") or "#000000",
         })
-        rt.print_y += 30
+        rt.print_y += line_step(size)
+        return
+
+    # ---------- 画布设置 ----------
+    if t == "canvas_import":
+        rt.canvas_imported = True
+        return
+
+    if t == "canvas_set":
+        v = eval_str_value(rt, stmt["expr"], ln, local_env)
+        if v is None and rt.err_cn:
+            return
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            rt.rt_err(ln, f"CFP {stmt['name']} 后面要写数字，例如 CFP width = 900",
+                      f"CFP {stmt['name']} needs a number")
+            return
+        n = int(v)
+        if stmt["name"] == "width":
+            if n < 200 or n > 8000:
+                rt.rt_err(ln, "CFP width 要在 200~8000 之间", "CFP width must be 200~8000")
+                return
+            rt.canvas_w = n
+        elif stmt["name"] == "height":
+            if n != 0 and (n < 120 or n > 20000):
+                rt.rt_err(ln, "CFP height 要在 120~20000 之间（0 表示自动）",
+                          "CFP height must be 120~20000 (0 = auto)")
+                return
+            rt.canvas_h = n
+        else:
+            if n < 10 or n > 400:
+                rt.rt_err(ln, "CFP line_height 要在 10~400 之间",
+                          "CFP line_height must be 10~400")
+                return
+            rt.canvas_lh = n
         return
 
     # ---------- 如果 ----------
@@ -2021,6 +2178,9 @@ def run_interpreter(code_text):
         "draw_cmds": rt.draw_cmds,
         "err_cn": rt.err_cn,
         "err_en": rt.err_en,
+        "canvas_width": rt.canvas_w,
+        "canvas_height": rt.canvas_h,
+        "line_height": rt.canvas_lh,
     }
 
 
@@ -2037,6 +2197,9 @@ def canvas_json(result, width=1000, line_height=30):
     err_cn = result.get("err_cn", [])
     err_en = result.get("err_en", [])
 
+    width = result.get("canvas_width", width) or width
+    line_height = result.get("line_height", line_height) or line_height
+
     bottom = 0
     for c in cmds:
         b = c.get("y", 0) + c.get("size", 24)
@@ -2045,6 +2208,9 @@ def canvas_json(result, width=1000, line_height=30):
     height = bottom + 40
     if height < 320:
         height = 320
+    fixed_h = result.get("canvas_height", 0) or 0
+    if fixed_h > 0:
+        height = fixed_h
 
     return {
         "ok": not err_cn,

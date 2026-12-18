@@ -65,7 +65,7 @@ def api_run():
 def api_info():
     return jsonify({
         "name": "CFP",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "impl": "python",
         "api": ["POST /run"],
     })
